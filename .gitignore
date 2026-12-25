@@ -1,1 +1,4 @@
 .vercel
+mixamo/sketchfab/
+.DS_Store
+__pycache__/

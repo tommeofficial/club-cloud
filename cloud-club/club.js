@@ -30,15 +30,15 @@ const PX_CAP = +new URLSearchParams(location.search).get('px') || 1.75;   // ?px
 const HOUSE = new URLSearchParams(location.search).get('house');   // ?house=<id>: the 24/7 Club Cloud room, where the robot is the DJ
 const FRIENDS = [[1, 2, 3, 4], [0, 5], [6, 8], [7, 9], [10, 11], [12, 13, 14], [15, 16], [17, 18], [19, 20], [21, 22, 23], [24, 25], [26, 27], [28, 29]]; // spot 0 and 5 are a pair
 const STYLES = ['raver', 'chill', 'social', 'filmer'];
-const DANCES = ['dance', 'dance2', 'dance3', 'dance4', 'dance5'];
+const DANCES = ['dance', 'dance2', 'dance3', 'dance4', 'dance5', 'dance6'];
 const RESTS = ['idle', 'bored', 'nails', 'fan', 'offensive'];
 // the dance floor's repertoire. Measured from the mocap: dance4 and dance5 are the small, low two-step grooves (feet
 // close and open, little arm), dance3 a shuffle, dance the wide hip-hop bounce, dance2 the big hip-swinging house move.
 // The two-step is what most people do most of the time; the wide hip-hop is kept to the lads and the hip-swinging one to the girls.
 const TIERS = {
   calm: { m: ['dance4', 'dance4', 'dance4', 'dance5'], f: ['dance4', 'dance4', 'dance4', 'dance5'] },
-  mid:  { m: ['dance4', 'dance4', 'dance3', 'dance5'], f: ['dance4', 'dance4', 'dance3', 'dance2'] },
-  high: { m: ['dance4', 'dance4', 'dance3', 'dance'], f: ['dance4', 'dance4', 'dance3', 'dance2'] },
+  mid:  { m: ['dance4', 'dance6', 'dance3', 'dance5'], f: ['dance4', 'dance6', 'dance3', 'dance2'] },
+  high: { m: ['dance4', 'dance6', 'dance3', 'dance'], f: ['dance4', 'dance6', 'dance3', 'dance2'] },
 };
 // Mixamo clips have different lengths and should play at their authored speed.
 const BEAT_LOOPS = new Set();
@@ -58,10 +58,22 @@ const SPREAD = (() => {
   }
   return chosen;
 })();
-const FEATURED = SPREAD.map((spot, k) => {
-  const sex = [1, 4, 7, 10, 13, 16].includes(k) ? 'm' : 'f';
-  return { model: `models/new_crowd_${sex}.glb?v=1`, sex, spot, scale: 1, style: ['raver', 'chill', 'social'][k % 3] };
-});
+// Real people (3D scans, see mixamo/crowd/CREDITS.md): twelve women and eight men. The number is the outfit (0 is what they were scanned in).
+const LOOKS = [['sophia', 0], ['nathan', 1], ['rumba', 0], ['manuel', 0], ['patrycja', 0], ['carla', 2], ['mike', 0], ['claudia', 1], ['mixed', 1], ['sophia', 1], ['eric', 1], ['rumba', 2],
+  ['manuel', 1], ['carla', 0], ['nathan', 0], ['patrycja', 2], ['mike', 1], ['claudia', 2], ['sophia', 2], ['rumba', 1]];
+const MEN = new Set(['nathan', 'manuel', 'mike', 'mixed', 'eric']);
+// each look takes the free place that is furthest from anyone with the same face
+const FEATURED = (() => {
+  const free = SPREAD.slice(), out = [];
+  LOOKS.forEach(([who, outfit], k) => {
+    const same = out.filter((f) => f.who === who);
+    const room = (i) => same.length ? Math.min(...same.map((f) => Math.hypot(SPOTS[i][0] - SPOTS[f.spot][0], SPOTS[i][1] - SPOTS[f.spot][1]))) : 0;
+    const spot = same.length ? free.reduce((a, i) => (room(i) > room(a) ? i : a)) : free[0];
+    free.splice(free.indexOf(spot), 1);
+    out.push({ who, outfit, sex: MEN.has(who) ? 'm' : 'f', spot, scale: [1, 0.97, 1.02][same.length % 3], style: ['raver', 'chill', 'social'][k % 3] });
+  });
+  return out;
+})();
 // the venue is a gaussian splat; it is scaled to metres and placed so the floor is y = 0
 // the scanned venue is kept behind a switch; the built room below lets the light show actually light the space
 const USE_SPLAT = false;
@@ -704,8 +716,8 @@ function updatePeople(dt) {
       const next = p.actions[want];
       next.reset(); next.setLoop(THREE.LoopRepeat, Infinity); next.enabled = true; next.setEffectiveWeight(1);
       if (!BEAT_LOOPS.has(want)) next.time = Math.random() * next.getClip().duration;
-      next.fadeIn(0.4).play();
-      if (p.loop && p.loop !== next) p.loop.fadeOut(0.4);
+      next.fadeIn(0.7).play();
+      if (p.loop && p.loop !== next) p.loop.fadeOut(0.7);
       p.loop = next; p.loopName = want;
     }
     if (p.loop && BEAT_LOOPS.has(p.loopName) && beats != null) {
@@ -765,7 +777,9 @@ function buildScene() {
   veil = new THREE.Mesh(new THREE.PlaneGeometry(4, 4), new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 1, depthTest: false, depthWrite: false, fog: false }));
   veil.position.z = -0.1; veil.renderOrder = 999; veil.visible = false; camera.add(veil); scene.add(camera);
   scene.add(new THREE.HemisphereLight(0x2a2f45, 0x050508, 0.35));
-  const front = new THREE.DirectionalLight(0x8a96c8, 0.7); front.position.set(0, 3, 4); scene.add(front); // spill from the booth onto the crowd's faces
+  const front = new THREE.DirectionalLight(0x9fb0e6, 0.8); front.position.set(0, 3, 4); scene.add(front); // spill from the booth onto the crowd's faces
+  // edge light from high at the back corners, in the show's colours: it picks people out from the dark room and from each other
+  for (const x of [-6, 6]) { const l = new THREE.DirectionalLight(0xffffff, 0.8); l.position.set(x, 4, -10); l.target.position.set(0, 1, -4); scene.add(l, l.target); crowdRims.push(l); }
   if (USE_SPLAT) buildSplatVenue(); else buildRoom();
   buildBooth();
   // moving heads on the truss throw beams through the haze; washes light the floor and crowd
@@ -926,8 +940,8 @@ function buildBackdrop() {
 }
 function updateCs(v) {
   if (!screen.white) return;
-  screen.white.emissiveIntensity = 0.9 + 4 * v;
-  screen.blue.emissiveIntensity = 1.0 + 4 * v;
+  screen.white.emissiveIntensity = 0.5 + 4.4 * v;
+  screen.blue.emissiveIntensity = 0.75 + 4.2 * v;
   screen.blue.emissive.setRGB(0.18 + 0.82 * v, 0.85 + 0.15 * v, 1); // the blue C burns white at full blast
   screen.blast = v;
 }
@@ -1136,17 +1150,38 @@ function buildSplatVenue() {
   ledMat = new THREE.MeshBasicMaterial({ color: 0x2f8cff });
 }
 
+const crowdRims = [];   // the two edge lights on the crowd
 const crowdMats = [];   // every crowd material, so the light show can dim and tint the glow
 async function loadCrowd() {
   const loader = new GLTFLoader();
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const [hairTextures, maleTextures, sources] = await Promise.all([
-    Promise.all(Array.from({length: 14}, (_, i) => new THREE.TextureLoader().loadAsync(`models/female_look_${i}.jpg?v=3`))),
-    Promise.all(Array.from({length: 6}, (_, i) => new THREE.TextureLoader().loadAsync(`models/male_look_${i}.jpg?v=3`))),
-    Promise.all(['f', 'm'].map((sex) => loader.loadAsync(`models/new_crowd_${sex}.glb?v=1`))),
+  const V = '?v=1', whos = [...new Set(FEATURED.map((f) => f.who))];
+  const small = (tex) => {   // phones get smaller pictures, to stay inside their memory
+    const im = tex.image; if (!LITE_EARLY || !im || im.width <= 768) return tex;
+    const c = document.createElement('canvas'); c.width = c.height = 768; c.getContext('2d').drawImage(im, 0, 0, 768, 768);
+    const t = new THREE.CanvasTexture(c); t.flipY = false; t.colorSpace = THREE.SRGBColorSpace; tex.dispose(); if (im.close) im.close(); return t;
+  };
+  const okay = (p) => p.catch((e) => { console.warn('crowd', e); return null; });   // one missing person must not empty the club
+  const [moves, bodies, outfits] = await Promise.all([
+    loader.loadAsync('models/crowd/crowd_moves.glb' + V),
+    Promise.all(whos.map((w) => okay(loader.loadAsync(`models/crowd/p_${w}.glb${V}`)))),
+    Promise.all(FEATURED.map((f) => (f.outfit ? okay(new THREE.TextureLoader().loadAsync(`models/crowd/p_${f.who}_${f.outfit}.webp${V}`)) : null))),
   ]);
-  for (const texture of [...hairTextures, ...maleTextures]) { texture.flipY = false; texture.colorSpace = THREE.SRGBColorSpace; }
-  const stars = FEATURED.map((f) => sources[f.sex === 'f' ? 0 : 1]);
+  for (const t of outfits) if (t) { t.flipY = false; t.colorSpace = THREE.SRGBColorSpace; }
+  const looks = outfits.map((t) => t && small(t));
+  bodies.forEach((g) => {
+    if (!g) return;
+    let own = null; g.scene.traverse((o) => { if (o.isMesh) { own ||= small(o.material.map); o.material.map = own; } });
+    g.scene.traverse((o) => { if (o.userData.leg) g.size = o.userData; });
+    // everyone shares the same moves; only the travel of the hips is fitted to each person's legs, so feet stay on the floor
+    g.animations = moves.animations.map((c) => new THREE.AnimationClip(c.name, c.duration, c.tracks.map((tr) => {
+      if (!tr.name.endsWith('.position')) return tr;
+      const n = tr.clone(), { leg, ankle } = g.size;
+      for (let k = 0; k < n.values.length; k += 3) { n.values[k] *= leg; n.values[k + 1] = n.values[k + 1] * leg + ankle; n.values[k + 2] *= leg; }
+      return n;
+    })));
+  });
+  const stars = FEATURED.map((f) => bodies[whos.indexOf(f.who)]);
   SPOTS.forEach(([x, z], i) => {
     const fi = FEATURED.findIndex((f, k) => f.spot === i && stars[k]);
     const star = fi >= 0 ? FEATURED[fi] : null;
@@ -1166,11 +1201,9 @@ async function loadCrowd() {
       const vary = (material) => {
         const mat = material.clone();
         if (!reducedMotion) { mat.transparent = true; mat.opacity = 0; fadeMaterials.push(mat); }
-        const look = star.sex === 'f' ? hairTextures[FEATURED.slice(0, fi).filter((f) => f.sex === 'f').length] : maleTextures[FEATURED.slice(0, fi).filter((f) => f.sex === 'm').length];
+        const look = looks[fi] || mat.map;
         // the picture is the base colour, so the club's lights fall on it; a little of it glows so people are never lost in the dark (the rig dims and tints that, see updateCrowdLight)
-        if (look) { mat.map = look; mat.color.set(0xffffff); mat.metalness = 0; mat.roughness = 0.82; mat.emissiveMap = look; mat.emissive.set(0xffffff); mat.emissiveIntensity = 0.3; crowdMats.push(mat); }
-        if (false && star.sex === 'f' && mat.emissiveMap) mat.emissiveMap = hairTextures[FEATURED.slice(0, fi).filter((f) => f.sex === 'f').length];
-        if (false && star.sex === 'm' && mat.emissiveMap) mat.emissiveMap = maleTextures[FEATURED.slice(0, fi).filter((f) => f.sex === 'm').length];
+        mat.map = look; mat.emissiveMap = look; mat.emissive.set(0xffffff); mat.emissiveIntensity = 0.3; crowdMats.push(mat);
         return mat;
       };
       o.material = Array.isArray(o.material) ? o.material.map(vary) : vary(o.material);
@@ -1728,13 +1761,14 @@ function lights(t, dt) {
   auto.blind = preDrop ? 0 : want > auto.blind ? want : Math.max(want, auto.blind - dt * 3);
   updateCs(auto.blind);
   if (preDrop && screen.white && screen.blue) { screen.white.emissiveIntensity = 0; screen.blue.emissiveIntensity = 0; }
-  if (bloom) bloom.strength = (LITE ? 0.6 : 0.75) * (1 - 0.6 * auto.blind); // a blinder hit blows out enough on its own: ease the glow so the crowd stays visible
+  if (bloom) bloom.strength = (LITE ? 0.34 : 0.4) * (1 - 0.3 * auto.blind); // a blinder hit blows out enough on its own: ease the glow so the crowd stays visible
   updateScreen(t, beat, pulse, colours, step, scrDark || preDrop, strobe || hitOn || !!sc.flash, sc.screen * (buildAmt > 0.15 ? Math.max(0.15, calm) : 1), bright);
   updateLasers(t, beat, dark || calm < 0.2 || sc.laser < 0.05);
   updateCo2(dt, t);
   // the crowd takes the show: its own glow is low (so the beams and washes do the lighting), tints towards the rig's colour, and drops away in a blackout
-  { const glow = (dark || preDrop) ? 0.04 : (0.12 + 0.22 * energy + 0.1 * pulse) * Math.min(1.3, bright) * (chill ? 0.9 : 1);
-    for (const m of crowdMats) { m.emissiveIntensity += (glow - m.emissiveIntensity) * Math.min(1, dt * 8); m.emissive.setRGB(1, 1, 1).lerp(_col.setHex(colours[step % colours.length]), 0.4); } }
+  { const glow = (dark || preDrop) ? 0.04 : (0.2 + 0.2 * energy + 0.08 * pulse) * Math.min(1.3, bright) * (chill ? 0.9 : 1);
+    for (const m of crowdMats) { m.emissiveIntensity += (glow - m.emissiveIntensity) * Math.min(1, dt * 8); m.emissive.setRGB(1, 1, 1).lerp(_col.setHex(colours[step % colours.length]), 0.25); }
+    crowdRims.forEach((l, i) => { l.intensity += (((dark || preDrop) ? 0 : (1.1 + 1.3 * energy + 0.5 * pulse) * Math.min(1.3, bright)) - l.intensity) * Math.min(1, dt * 8); l.color.setRGB(1, 1, 1).lerp(_col.setHex(colours[(step + i) % colours.length]), 0.55); }); }
 }
 
 // CO2 goes off on most drops, but only once a song: a deck's track is the song; with no deck (a stream, a mix) it is once every few minutes
@@ -2615,7 +2649,7 @@ async function startClub() {
   composer = new EffectComposer(renderer);
   composer.addPass(new RenderPass(scene, camera));
   const fxPass = new RenderPass(fx, camera); fxPass.clear = false; fxPass.clearDepth = false; composer.addPass(fxPass);
-  bloom = LITE ? new UnrealBloomPass(new THREE.Vector2(256, 256), 0.6, 0.45, 0.86) : new UnrealBloomPass(new THREE.Vector2(256, 256), 0.75, 0.55, 0.82); composer.addPass(bloom);
+  bloom = LITE ? new UnrealBloomPass(new THREE.Vector2(256, 256), 0.34, 0.45, 0.88) : new UnrealBloomPass(new THREE.Vector2(256, 256), 0.4, 0.5, 0.88); composer.addPass(bloom);
   composer.addPass(new OutputPass());
   resize();
   // The DJ and room are enough for the first useful frame. Let the crowd download
