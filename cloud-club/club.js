@@ -31,20 +31,21 @@ const PX_CAP = +new URLSearchParams(location.search).get('px') || 1.75;   // ?px
 const HOUSE = new URLSearchParams(location.search).get('house');   // ?house=<id>: the 24/7 Club Cloud room, where the robot is the DJ
 const FRIENDS = [[1, 2, 3, 4], [0, 5], [6, 8], [7, 9], [10, 11], [12, 13, 14], [15, 16], [17, 18], [19, 20], [21, 22, 23], [24, 25], [26, 27], [28, 29]]; // spot 0 and 5 are a pair
 const STYLES = ['raver', 'chill', 'social', 'filmer'];
-const DANCES = ['dance', 'dance2', 'dance3', 'dance4', 'dance5', 'dance6'];
+const DANCES = ['dance', 'dance2', 'dance3', 'dance4', 'dance5', 'dance6', 'dance7', 'dance8', 'dance9'];
 const RESTS = ['idle', 'bored', 'nails', 'fan', 'offensive'];
 // the dance floor's repertoire. Measured from the mocap: dance4 and dance5 are the small, low two-step grooves (feet
 // close and open, little arm), dance3 a shuffle, dance the wide hip-hop bounce, dance2 the big hip-swinging house move.
 // The two-step is what most people do most of the time; the wide hip-hop is kept to the lads and the hip-swinging one to the girls.
+// dance7 sways with the arms up, dance8 and dance9 are two girls' routines. Each list says what suits the mood; who gets which is shared out so neighbours differ (chooseDance).
 const TIERS = {
-  calm: { m: ['dance4', 'dance4', 'dance4', 'dance5'], f: ['dance4', 'dance4', 'dance4', 'dance5'] },
-  mid:  { m: ['dance4', 'dance6', 'dance3', 'dance5'], f: ['dance4', 'dance6', 'dance3', 'dance2'] },
-  high: { m: ['dance4', 'dance6', 'dance3', 'dance'], f: ['dance4', 'dance6', 'dance3', 'dance2'] },
+  calm: { m: ['dance4', 'dance5', 'dance6', 'dance3'], f: ['dance4', 'dance5', 'dance6', 'dance8', 'dance9'] },
+  mid:  { m: ['dance4', 'dance6', 'dance3', 'dance5', 'dance'], f: ['dance4', 'dance6', 'dance3', 'dance2', 'dance8', 'dance9', 'dance7'] },
+  high: { m: ['dance4', 'dance6', 'dance3', 'dance', 'dance7', 'hype'], f: ['dance2', 'dance6', 'dance3', 'dance7', 'dance8', 'dance9', 'hype'] },
 };
 // Mixamo clips have different lengths and should play at their authored speed.
 const BEAT_LOOPS = new Set();
 // the tempo each dance was performed at, and when (in seconds) the knees dip on the beat: used to put every step on the kick
-const CLIP_BEAT = { dance: [99.6, 0.582], dance2: [126.4, 0.944], dance3: [94, 0.65], dance4: [99, 0.491], dance5: [96.4, 0.586], dance6: [85.8, 0.172] };
+const CLIP_BEAT = { dance: [99.4, 0.203], dance2: [127, 0.93], dance3: [94.2, 0.64], dance4: [99.2, 0.458], dance5: [96.3, 0.552], dance6: [85.8, 0.189], dance7: [97, 0.51], dance8: [95.2, 0.491], dance9: [134.4, 0.493], hype: [95.5, 0.602] };
 // where the crowd stands (x, z) — the DJ looks down -Z from the booth at z = 0
 // kept on the open floor: clear of the counter between the columns (z < -4.3) and the side tables (|x| > 2.2)
 const SPOTS = [[-1.2, -2.6], [0.1, -2.4], [1.25, -2.7], [-0.55, -3.3], [0.7, -3.35], [-2.1, -4.4], [1.9, -4.6], [-0.9, -5.4], [0.8, -5.9], [-2.0, -6.0],
@@ -352,22 +353,40 @@ function everyone(clip, chance, lines) {
   }
 }
 
+// One move melts into another: the new move starts straight away, the body keeps the difference from where it was, and that difference dies away.
+// (Averaging two dances instead can flip an arm right round when they disagree, and jumps if you change your mind halfway.)
+function blendTo(o, act, secs) {
+  if (o.mixTo === act) { act.paused = false; return true; }          // already doing it: leave it where it is in the move
+  if (o.mixTo) { o.mixTo.stop(); o.melt = { age: 0, secs, fresh: true }; }
+  o.mixTo = act; act.reset().setEffectiveWeight(1).play();
+  return false;
+}
+const _meltQ = new THREE.Quaternion(), _meltI = new THREE.Quaternion();
+const poseOf = (o) => { if (!o.pose) { o.pose = []; o.root.traverse((b) => { if (b.isBone) o.pose.push({ b, raw: b.quaternion.clone(), out: b.quaternion.clone(), off: new THREE.Quaternion() }); }); o.hipOut = new THREE.Vector3(); o.hipOff = new THREE.Vector3(); } return o.pose; };
+function poseBefore(o) { for (const e of poseOf(o)) e.b.quaternion.copy(e.raw); if (o.hipRaw && o.rig.hips) o.rig.hips.position.copy(o.hipRaw); }
+function poseAfter(o, dt) {
+  const P = poseOf(o), m = o.melt, hips = o.rig.hips; for (const e of P) e.raw.copy(e.b.quaternion); if (hips) (o.hipRaw ||= new THREE.Vector3()).copy(hips.position);
+  if (m) {
+    if (m.fresh) { m.fresh = false; for (const e of P) { e.off.copy(e.out).multiply(_meltI.copy(e.raw).invert()); if (e.off.w < 0) e.off.set(-e.off.x, -e.off.y, -e.off.z, -e.off.w); } if (hips) o.hipOff.copy(o.hipOut).sub(hips.position); }
+    m.age += dt; const x = Math.min(1, m.age / m.secs), k = 1 - x * x * x * (x * (x * 6 - 15) + 10);
+    if (x >= 1) o.melt = null; else { for (const e of P) { _meltQ.identity().slerp(e.off, k); e.b.quaternion.premultiply(_meltQ); } if (hips) hips.position.addScaledVector(o.hipOff, k); }
+  }
+  for (const e of P) e.out.copy(e.b.quaternion); if (hips) o.hipOut.copy(hips.position);
+}
 function react(p, clip, lines, force) {
   if (!p || (p.busy && !force)) return;
   if (clip === 'cheer') clip = p.actions.hype ? 'hype' : 'clap';
   if (clip === 'fall' && p.actions.talk) clip = 'boo'; // scanned people don't keel over
   if (clip === 'laugh') return; // the laugh's lean looked wrong, so nobody does it
-  const act = p.actions[clip]; if (!act) return;
+  const act = p.actions[clip]; if (!act || act === p.mixTo) return;   // already doing it
   p.busy = true;
   sfx.react(clip);
-  act.reset(); act.setLoop(THREE.LoopOnce, 1); act.clampWhenFinished = true; act.timeScale = 1;
-  act.fadeIn(0.15).play();
-  if (p.loop) p.loop.fadeOut(0.15);
+  blendTo(p, act, 0.5); act.setLoop(THREE.LoopOnce, 1); act.clampWhenFinished = true; act.timeScale = p.rate || 1;
   const dur = act.getClip().duration * 1000 + (clip === 'fall' ? 3200 : 0);
   if (lines) say(p, pick(lines));
   if (clip === 'throw') setTimeout(() => launch(p, p.throwing || 'drink'), 380);
   clearTimeout(p.timer);
-  p.timer = setTimeout(() => { act.fadeOut(0.35); p.busy = false; p.loopName = null; }, dur);
+  p.timer = setTimeout(() => { p.busy = false; p.loopName = null; }, dur);
 }
 
 function throwAt(kind) {
@@ -514,8 +533,7 @@ function crowdMoments(t, playing) {
     crowdEvents.drop = brain.lastDrop;
     for (const p of people) {
       if (!playing) continue;
-      const dances = (p.sex === 'f' ? ['dance2', 'dance3', 'dance5'] : ['dance', 'dance5']).filter((d) => p.dances.includes(d));
-      if (dances.length) p.dance = pick(dances);
+      if (Math.random() < 0.6) p.swapAt = t + rnd(0.05, 1.6);   // most people change up, each in their own moment
       p.hold = null; p.nextThink = Math.max(p.nextThink, t + rnd(4, 8));
       const chance = light.style === 'chill' ? 0.12 : p.style === 'chill' ? 0.2 : 0.35;
       if (!p.busy && Math.random() < chance) setTimeout(() => react(p, p.actions.hype && Math.random() < 0.45 ? 'hype' : 'clap'), rnd(100, 800));
@@ -531,7 +549,7 @@ function crowdMoments(t, playing) {
   // Use a smaller groove during a breakdown; these rigs have no hands-up clip.
   const build = playing && brain.lowSince > 2.5;
   if (build && !crowdEvents.build) for (const p of people) {
-    if (p.dances.includes('dance4')) p.dance = 'dance4';
+    if (Math.random() < 0.4) setTimeout(() => { if (brain.lowSince > 2) p.dance = p.dances.includes('dance5') && Math.random() < 0.5 ? 'dance5' : 'dance4'; }, rnd(0, 4000));   // some people ease off into a smaller groove, at different times
     if (light.style !== 'chill' && Math.random() < 0.4) setTimeout(() => { if (brain.lowSince > 2) raise(p, 'both', rnd(4, 8)); }, rnd(200, 3000));   // hands creep up as it builds
   }
   crowdEvents.build = build;
@@ -554,11 +572,30 @@ function crowdMoments(t, playing) {
 }
 const _v = new THREE.Vector3(), DJ_HEAD = new THREE.Vector3(0, 1.85, 0);
 // pick a move that fits the music: energy (and tempo) set how big, the dancer's own sex which of the big ones they use
+// Shares the dances out: whatever the fewest people are doing, and never what somebody close by is doing, so no two neighbours look like copies.
 function chooseDance(p, bpm) {
-  const e = brain.hype + p.bias + (bpm > 138 ? 8 : bpm < 108 ? -10 : 0);
+  const e = brain.hype + p.bias + (bpm > 138 ? 8 : bpm < 108 ? -10 : 0) + (light.style === 'chill' ? -30 : 0);
   const tier = e > 72 ? 'high' : e > 56 ? 'mid' : 'calm';
-  const pool = (TIERS[tier][p.sex] || TIERS[tier].m).filter((d) => p.dances.includes(d) && d !== p.dance);
-  return pool.length ? pick(pool) : p.dance;
+  const pool = (TIERS[tier][p.sex] || TIERS[tier].m).filter((d) => (p.dances.includes(d) || (d === 'hype' && has(p, d) && p.style !== 'chill')) && d !== p.dance);
+  let best = p.dance, low = 1e9;
+  for (const d of pool) {
+    let c = Math.random() * 1.6;
+    for (const q of people) if (q !== p && q.dance === d) { const dist = Math.hypot(q.home.x - p.home.x, q.home.z - p.home.z); c += 1 + (dist < 1.9 ? 2.5 : 0) + (q.mir === p.mir ? 0.4 : 0); }
+    if (c < low) { low = c; best = d; }
+  }
+  return best;
+}
+// where in the dance to come in: on the beat, but as far as possible from anyone else doing the same one
+function danceStart(p, name, beats) {
+  const cb = CLIP_BEAT[name], dur = p.actions[name].getClip().duration, step = cb ? 60 / cb[0] : 0.5, n = Math.max(1, Math.floor(dur / step));
+  const others = people.filter((q) => q !== p && q.loopName === name && q.loop).map((q) => q.loop.time);
+  const pos = beats != null ? fr((beats + p.lag + p.off) / (p.half || 1)) * step : Math.random() * step; let best = 0, far = -1;
+  for (let k = 0; k < 6; k++) {
+    const at = (((cb ? cb[1] : 0) + pos + Math.floor(Math.random() * n) * step) % dur + dur) % dur;
+    let d = dur; for (const o of others) { const x = Math.abs(o - at); d = Math.min(d, x, dur - x); }
+    if (d > far) { far = d; best = at; }
+  }
+  return best;
 }
 function applyRemote(t) {
   if (remote.on && performance.now() - remote.rx > 1500) endSync(); // the DJ's packets stopped: back to following the sound
@@ -668,17 +705,24 @@ function reach(arm, fore, hand, target, pole, w) {
 // arms in the air: a fist pump on the beat, both hands up and waving, or a point at the booth
 function raise(p, kind, secs) {
   if (p.robot || !p.rig || !p.rig.armL || !p.rig.armR) return;
-  p.raise = { until: clock.elapsedTime + secs, kind, side: kind === 'both' ? 0 : Math.random() < 0.5 ? 1 : -1 };
+  const now = clock.elapsedTime;
+  if (p.raise && p.up > 0.1) {   // an arm is already up: keep it there, or bring it down before doing something else with it
+    if (p.raise.kind === kind) p.raise.until = Math.max(p.raise.until, now + secs); else { p.raise.until = Math.min(p.raise.until, now); p.nextRaise = [kind, secs]; }
+    return;
+  }
+  p.nextRaise = null;
+  p.raise = { until: now + secs, kind, side: kind === 'both' ? 0 : Math.random() < 0.5 ? 1 : -1 };
 }
-function raiseArms(p, hit, side) {
+function raiseArms(p, hit, side, b) {
+  const o = p.own, sw = (sgn) => Math.sin((b * (o.hopHalf ? 0.5 : 1) + o.ph + sgn * o.uneven * 0.4) * Math.PI) * o.wave;   // hands wave on their own, not as a pair
   const g = p.rig, kind = p.raise.kind, w = p.up * p.up * (3 - 2 * p.up), yaw = p.root.rotation.y, c = Math.cos(yaw), s = Math.sin(yaw);
   const room = (x, y, z) => _u1.set(x * c + z * s, y, -x * s + z * c);   // body space (x: their left, z: forwards) to the room
   const arm = (sgn, a, f, h) => {
     if (!a || !f || !h) return;
     if (kind === 'point') { aimBone(a, f, room(sgn * 0.25, 0.5, 1), w); aimBone(f, h, room(sgn * 0.08, 0.55 + 0.3 * hit, 1), w); }
     else if (kind === 'phone') { aimBone(a, f, room(sgn * 0.12, 0.05, 1), w); aimBone(f, h, room(-sgn * 0.22, 1, 0.42), w); }
-    else if (kind === 'both') { aimBone(a, f, room(sgn * 0.42 + side * 0.3, 1, 0.2), w); aimBone(f, h, room(sgn * 0.12 + side * 0.5, 1, 0.1), w); }
-    else { aimBone(a, f, room(sgn * 0.3, 1, 0.3), w); aimBone(f, h, room(sgn * 0.05, 1, 0.1 + 0.8 * hit), w); }
+    else if (kind === 'both') { aimBone(a, f, room(sgn * 0.42 * o.wide + sw(sgn) * 0.25, o.high * (1 + sgn * o.uneven), 0.2 + o.bend), w); aimBone(f, h, room(sgn * (0.12 - 0.3 * o.bend) + sw(sgn) * 0.45, 1, 0.1 + 0.25 * hit * o.bend), w); }
+    else { aimBone(a, f, room(sgn * 0.3 * o.wide, o.high, 0.3 + o.bend * 0.5), w); aimBone(f, h, room(sgn * 0.05 + 0.15 * sw(sgn), 1, 0.1 + (0.5 + 0.6 * o.wave) * hit), w); }
   };
   if (p.raise.side >= 0) arm(1, g.armL, g.foreL, g.handL);
   if (p.raise.side <= 0) arm(-1, g.armR, g.foreR, g.handR);
@@ -693,25 +737,32 @@ function grooveBody(p, dt, t, beats, playing) {
   p.jump = ez(p.jump, dancing && t < p.jumpUntil ? 1 : 0, 4);
   p.surge = ez(p.surge, playing && t < p.surgeUntil ? 1 : 0, 1.1);
   const raising = playing && !p.busy && !!p.raise && t < p.raise.until;
-  p.up = ez(p.up, raising ? 1 : 0, raising ? 4.5 : 3);
-  const b = (beats != null ? beats : t * 2.07) + p.lag, rate = p.slow || chill ? 0.5 : 1;
-  const hit = Math.pow(1 - fr(b * rate), 2.2), late = Math.pow(1 - fr(b * rate - 0.14), 2.2), side = Math.sin(b * rate * Math.PI);
-  const amp = p.groove * p.energy * (0.5 + brain.hype / 120) * (chill ? 0.6 : rave ? 1.2 : 1);
+  p.up = ez(p.up, raising ? 1 : 0, (raising ? 4.5 : 3) * p.own.quick);
+  const o = p.own, b = (beats != null ? beats : t * 2.07) + ownLag(p, t), rate = chill || p.half === 2 ? 0.5 : 1;
+  // each person leans their own way, some every beat and some every other, and puts more in at some moments than others
+  const hit = thump(b * rate, 2), late = thump(b * rate * (o.slow < 1 ? 0.5 : 1) - o.late, 2), side = o.way * Math.sin((b * rate * o.slow + o.ph * 0.3) * Math.PI);
+  const amp = p.groove * p.energy * (0.5 + brain.hype / 120) * (chill ? 0.6 : rave ? 1.2 : 1) * (0.8 + 0.4 * wob(p, t, 0.37, 2));
   const hx = -p.home.x, hz = -p.home.z, hl = Math.hypot(hx, hz) || 1, push = 0.32 * p.surge;
-  const yaw = p.face + p.yaw + Math.sin(t * 0.21 + p.seed) * 0.1, sx = side * 0.035 * amp;
+  const yaw = p.face + p.yaw + 0.16 * wob(p, t, 0.17, 3), sx = side * 0.035 * amp * o.side;
   p.root.rotation.set(0, yaw, 0);
-  const hop = Math.max(0, Math.sin(fr(b) * Math.PI)) * 0.11 * p.jump;
+  const hop = Math.max(0, Math.sin(fr(b * (o.hopHalf ? 0.5 : 1)) * Math.PI * (o.hopHalf ? 2 : 1))) * 0.11 * o.hop * p.jump;
   p.root.position.set(p.home.x + Math.sin(t * 0.13 + p.seed) * 0.1 + hx / hl * push, hop,
-    p.home.z + Math.cos(t * 0.11 + p.seed) * 0.1 + hz / hl * push);
+    p.home.z + Math.cos(t * 0.11 + p.seed * 1.7) * 0.1 + hz / hl * push);
   if (!g) return;
-  if (amp > 0.01 && g.hips && g.footL && g.footR) plantFeet(p, sx, -0.04 * hit * amp * (1 - p.jump), side * 0.035 * amp);
+  if (amp > 0.01 && g.hips && g.footL && g.footR) plantFeet(p, sx, -0.04 * hit * amp * o.dip * (1 - p.jump), side * 0.035 * amp * o.side);
+  const w1 = wob(p, t, 0.5, 4), w2 = wob(p, t, 0.43, 5), w3 = wob(p, t, 0.61, 6);
+  if (g.spine) { g.spine.rotateX(o.stoop + 0.02 * w1 + (amp > 0.01 ? 0.035 * hit * amp * o.dip : 0)); g.spine.rotateZ(o.roll + 0.018 * w2); }
   if (amp > 0.01) {
-    if (g.spine) g.spine.rotateX(0.035 * hit * amp);
-    if (g.chest) { g.chest.rotateX(0.06 * hit * amp); g.chest.rotateY(side * 0.07 * amp); }
-    if (g.neck) g.neck.rotateX(0.05 * late * amp);
-    if (g.head) g.head.rotateX(0.09 * late * amp);
+    if (g.chest) { g.chest.rotateX(0.06 * hit * amp * o.dip); g.chest.rotateY(side * 0.07 * amp * o.twist); }
+    if (g.neck) g.neck.rotateX(0.05 * late * amp * o.nod);
+    if (g.head) { g.head.rotateX(0.09 * late * amp * o.nod); g.head.rotateZ(side * -0.05 * amp * o.side); }
   }
-  if (p.up > 0.01 && p.raise) raiseArms(p, hit, side);
+  // arms carried their own way, never quite the same twice
+  if (p.groove > 0.02) { const k = p.groove * o.loose;
+    if (g.armL) { g.armL.rotateX(o.arms + 0.1 * k * w2); g.armL.rotateZ(0.09 * k * w3); } if (g.armR) { g.armR.rotateX(o.arms + 0.1 * k * w3); g.armR.rotateZ(0.09 * k * w1); }
+    if (g.foreL) g.foreL.rotateZ(0.13 * k * w1); if (g.foreR) g.foreR.rotateZ(0.13 * k * w2); }
+  if (p.nextRaise && p.up <= 0.1) raise(p, ...p.nextRaise);
+  if (p.up > 0.01 && p.raise) raiseArms(p, hit, side, b * rate);
 }
 
 // move the hips (sideways, down, and a little tilt) and bend the knees to suit, so the shoes stay exactly where the dance put them
@@ -726,13 +777,19 @@ function plantFeet(p, dx, dy, tilt) {
   });
   const s = p.root.scale.x;
   g.hipsAt = (g.hipsAt || new THREE.Vector3()).copy(g.hips.position);
-  g.hips.position.x += dx / s; g.hips.position.y += dy / s; g.hips.rotateZ(tilt); g.hips.updateWorldMatrix(true, true);
+  g.hips.parent.getWorldQuaternion(_fq); _kn.set(dx / s, dy / s, 0).applyQuaternion(p.root.quaternion).applyQuaternion(_fq.invert());   // body space to whatever the hips hang from
+  g.hips.position.add(_kn); g.hips.rotateZ(tilt); g.hips.updateWorldMatrix(true, true);
   legs.forEach(([up, shin, foot], i) => {
     const f = _pf[i]; reach(up, shin, foot, f.at, f.pole, 1);
     foot.parent.getWorldQuaternion(_fq); foot.quaternion.copy(_fq.invert().multiply(f.q));
   });
 }
 
+// the thump of a beat on a body: it gathers just before, lands on the beat, and eases off (x is in beats)
+const thump = (x, k) => { x = fr(x); if (x > 0.8) { x = (x - 0.8) / 0.2; return x * x * (3 - 2 * x); } return Math.pow(1 - x / 0.8, k); };
+// slow, smooth wandering between about -1 and 1, different for every person and every use
+const wob = (p, t, speed, k) => (Math.sin(t * speed + p.seed * (1 + k * 0.37)) + Math.sin(t * speed * 0.617 + p.seed * (2.3 + k * 0.71))) * 0.6;
+const ownLag = (p, t) => p.lag + p.off + 0.05 * wob(p, t, 0.23, 1);
 let lastBeats = null, lastKick = 0;   // the beat this frame, for the DJ
 function updatePeople(dt) {
   const c = cc() || { decks: [], chanGain: () => 0 };
@@ -754,7 +811,7 @@ function updatePeople(dt) {
     if (t > p.nextThink) { p.nextThink = t + rnd(3, 8); think1(p, t, playing); }
     if (p.hold && t > p.hold.until) { p.hold = null; p.yawTarget = 0; p.look = null; }
     // every new phrase, dancers may switch to another of their dances
-    if (phrase !== p.phrase) { p.phrase = phrase; if (p.dances.length > 1 && Math.random() < 0.5) p.swapAt = t + rnd(0.01, 3); }   // not all on the same frame
+    if (phrase !== p.phrase) { p.phrase = phrase; if (p.dances.length > 1 && Math.random() < 0.5) p.swapAt = t + rnd(0.01, 7); }   // spread right through the phrase
     if (p.swapAt && t > p.swapAt) { p.swapAt = 0; p.dance = chooseDance(p, tempo); }
     if (!playing && t > (p.restUntil || 0)) { p.restUntil = t + rnd(8, 20); if (p.rests.length > 1 && Math.random() < 0.5) p.rest = pick(p.rests); }
     let want = t < p.startupUntil ? (p.dance || p.rest || 'idle') : (p.rest || 'idle');
@@ -763,16 +820,16 @@ function updatePeople(dt) {
       const vibe = light.style === 'chill' ? -22 : light.style === 'rave' ? 14 : 0;
       const e = brain.hype + p.bias + vibe, mellow = light.style === 'chill', wild = light.style === 'rave';
       const dancer = ((p.seed * 13.37) % 1) < 0.45;                     // on chill only some people dance, gently; the rest sway on the spot
-      want = mellow ? (dancer && e > 38 ? (has(p, 'dance3') ? 'dance3' : p.dance || p.rest) : p.rest)
-        : e > 74 && has(p, 'hype') && (wild || p.style !== 'chill') ? 'hype' : e > 48 ? p.dance || p.rest : p.rest;
+      if (mellow && !TIERS.calm[p.sex].includes(p.dance)) p.dance = chooseDance(p, tempo);
+      want = mellow ? (dancer && e > 38 ? p.dance || p.rest : p.rest) : e > 48 || wild ? p.dance || p.rest : p.rest;
     }
     if (p.hold) want = p.hold.name;
     if (!p.busy && want !== p.loopName && p.actions[want]) {
       const next = p.actions[want];
-      next.reset(); next.setLoop(THREE.LoopRepeat, Infinity); next.enabled = true; next.setEffectiveWeight(1);
-      if (!BEAT_LOOPS.has(want)) next.time = Math.random() * next.getClip().duration;
-      next.fadeIn(0.7).play();
-      if (p.loop && p.loop !== next) p.loop.fadeOut(0.7);
+      const melt = CLIP_BEAT[want] && CLIP_BEAT[p.loopName] ? 1.1 : 0.7, seen = blendTo(p, next, melt);   // one dance melts into the next
+      next.setLoop(THREE.LoopRepeat, Infinity);
+      p.half = CLIP_BEAT[want] && playing && (light.style === 'chill' || tempo / CLIP_BEAT[want][0] > 1.52 || (p.slow && tempo / CLIP_BEAT[want][0] > 1.12)) ? 2 : 1;   // some people take it at half time
+      if (!seen) next.time = danceStart(p, want, beats);
       p.loop = next; p.loopName = want;
     }
     if (p.loop && BEAT_LOOPS.has(p.loopName) && beats != null) {
@@ -784,8 +841,10 @@ function updatePeople(dt) {
       const cb = CLIP_BEAT[p.loopName];
       if (cb && playing) {
         // step on the kick: play the move at the music's tempo, then nudge it until its dips land on the beat. Half time when that suits the tune or the person better.
-        let k = tempo / cb[0]; const half = k > 1.52 || light.style === 'chill' ? 2 : 1; k /= half;
-        if (beats != null) { const e = fr((beats + p.lag * 0.6) / half - (p.loop.time - cb[1]) * cb[0] / 60 + 0.5) - 0.5; k *= 1 + THREE.MathUtils.clamp(e * 0.7, -0.22, 0.22); }
+        // Nobody lands exactly on it: each is a little early or late, wanders, and some dance to the off-beat.
+        const half = p.half || 1; let k = tempo / cb[0] / half;
+        if (beats != null) { const e = fr((beats + ownLag(p, t)) / half - (p.loop.time - cb[1]) * cb[0] / 60 + 0.5) - 0.5; k *= 1 + THREE.MathUtils.clamp(e * 0.6, -0.18, 0.18); }
+        k *= 1 + 0.05 * wob(p, t, 0.9, 7);   // people push and relax, they don't run like a clock
         p.loop.timeScale = THREE.MathUtils.clamp(k, 0.5, 1.6);
       } else p.loop.timeScale = DANCES.includes(p.loopName) ? 0.9 * p.rate : p.loopName === 'hype' ? THREE.MathUtils.clamp(tempo / 110, 0.9, 1.25) : p.rate;
     }
@@ -793,11 +852,11 @@ function updatePeople(dt) {
     // undo last frame's breathing and head turn first, so they never pile up when no clip is writing these bones
     if (p.chest && p.chestQ) p.chest.quaternion.copy(p.chestQ);
     if (p.head && p.headQ) p.head.quaternion.copy(p.headQ);
-    p.mixer.update(dt);
+    poseBefore(p); p.mixer.update(dt);
     p.root.visible = true;
     if (p.chest) (p.chestQ ||= new THREE.Quaternion()).copy(p.chest.quaternion);
     if (p.head) (p.headQ ||= new THREE.Quaternion()).copy(p.head.quaternion);
-    rigSave(p.rig);
+    rigSave(p.rig); poseAfter(p, dt);
     // turn towards a friend when talking, drift a little on the spot, breathe, and keep an eye on the DJ
     p.yaw += (p.yawTarget - p.yaw) * Math.min(1, dt * 3);
     grooveBody(p, dt, t, beats, playing);
@@ -811,10 +870,13 @@ function updatePeople(dt) {
       if (t > p.robot.nextLook) { p.robot.nextLook = t + 0.9 + Math.random() * 1.6; p.robot.lookYaw = Math.random() < 0.6 ? 0 : (Math.round(Math.random() * 4) - 2) * 0.25; }
       p.head.rotateY(p.robot.lookYaw);
     } else if (p.head && !p.busy) {
-      const tgt = p.look ? p.look.root.position.clone().setY(1.6) : DJ_HEAD;
-      p.head.getWorldPosition(_v);
-      let a = Math.atan2(tgt.x - _v.x, tgt.z - _v.z) - p.root.rotation.y; a = Math.atan2(Math.sin(a), Math.cos(a));
-      p.head.rotateY(THREE.MathUtils.clamp(a, -0.7, 0.7) * 0.5);
+      // eyes wander: mostly the DJ, sometimes a neighbour, up at the lights, or down into the music. The head turns there and settles, it never snaps.
+      const z = p.gaze;
+      if (t > z.next) { const x = Math.random(); z.next = t + rnd(1.5, 6); z.at = x < 0.5 ? 1 : 0; z.toYaw = x < 0.5 ? 0 : rnd(-0.75, 0.75); z.toUp = x < 0.5 ? rnd(-0.04, 0.04) : x < 0.72 ? rnd(-0.05, 0.08) : x < 0.84 ? -0.3 : rnd(0.12, 0.3); }
+      let a = z.toYaw;
+      if (p.look || z.at) { const tgt = p.look ? p.look.root.position : DJ_HEAD; p.head.getWorldPosition(_v); a = Math.atan2(tgt.x - _v.x, tgt.z - _v.z) - p.root.rotation.y; a = THREE.MathUtils.clamp(Math.atan2(Math.sin(a), Math.cos(a)), -0.7, 0.7) * 0.6; }
+      const ek = 1 - Math.exp(-dt * 3.2 * p.own.quick); z.yaw += (a - z.yaw) * ek; z.up += ((p.look ? 0 : z.toUp) - z.up) * ek;
+      p.head.rotateY(z.yaw); p.head.rotateX(z.up);
     }
     updateRobot(p, t, kickPulse);
     if (p.robot && beats != null && BEAT_LOOPS.has(p.loopName)) { // whirr as it snaps into a new pose
@@ -1304,6 +1366,17 @@ function updateShades() {
 const crowdRims = [];   // the two edge lights on the crowd
 let crowdFront = null;    // the light from the booth on the crowd's faces
 const crowdMats = [];   // every crowd material, so the light show can dim and tint the glow
+let _moves = null;
+const movesReady = () => _moves ||= new GLTFLoader().loadAsync('models/crowd/crowd_moves.glb?v=7');   // shared by the crowd and the DJ
+// the same dance seen in a mirror: left and right change places
+function mirrorClip(c) {
+  return new THREE.AnimationClip(c.name, c.duration, c.tracks.map((tr) => {
+    const n = tr.clone(); n.name = tr.name.replace(/Left|Right/, (x) => (x === 'Left' ? 'Right' : 'Left')); const v = n.values;
+    if (tr.name.endsWith('.position')) for (let k = 0; k < v.length; k += 3) v[k] = -v[k];
+    else for (let k = 0; k < v.length; k += 4) { v[k + 1] = -v[k + 1]; v[k + 2] = -v[k + 2]; }
+    return n;
+  }));
+}
 async function loadCrowd() {
   const loader = new GLTFLoader();
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -1314,21 +1387,24 @@ async function loadCrowd() {
     const t = new THREE.CanvasTexture(c); t.flipY = false; t.colorSpace = THREE.SRGBColorSpace; tex.dispose(); if (im.close) im.close(); return t;
   };
   const okay = (p) => p.catch((e) => { console.warn('crowd', e); return null; });   // one missing person must not empty the club
-  const moves = await loader.loadAsync('models/crowd/crowd_moves.glb' + V);
+  const moves = await movesReady();
+  const flipped = moves.animations.map(mirrorClip);
   const fetchBody = async (w) => {
     const g = await loader.loadAsync(`models/crowd/p_${w}.glb${V}`);
     let own = null; g.scene.traverse((o) => { if (o.isMesh) { own ||= small(o.material.map); o.material.map = own; } });
     g.scene.traverse((o) => { if (o.userData.leg) g.size = o.userData; });
     // everyone shares the same moves; only the travel of the hips is fitted to each person's legs, so feet stay on the floor
-    g.animations = moves.animations.map((c) => new THREE.AnimationClip(c.name, c.duration, c.tracks.map((tr) => {
+    const fit = (list) => list.map((c) => new THREE.AnimationClip(c.name, c.duration, c.tracks.map((tr) => {
       if (!tr.name.endsWith('.position')) return tr;
       const n = tr.clone(), { leg, ankle } = g.size;
       for (let k = 0; k < n.values.length; k += 3) { n.values[k] *= leg; n.values[k + 1] = n.values[k + 1] * leg + ankle; n.values[k + 2] *= leg; }
       return n;
     })));
+    g.animations = fit(moves.animations); g.mirrored = fit(flipped);
     return g;
   };
   const bodies = Object.fromEntries(whos.map((w) => [w, okay(fetchBody(w))]));
+  let nMade = 0;
   const at = (i) => people.find((q) => q.spot === i);
   // people walk in one by one as they arrive, so nobody waits for the slowest download
   await Promise.all(FEATURED.map(async (star) => {
@@ -1336,7 +1412,7 @@ async function loadCrowd() {
       ? okay(new THREE.TextureLoader().loadAsync(`models/crowd/p_${star.who}_${star.outfit}.webp${V}`).then((t) => { t.flipY = false; t.colorSpace = THREE.SRGBColorSpace; return small(t); })) : null]);
     if (!src) return;
     const i = star.spot, [x, z] = SPOTS[i];
-    const anims = src.animations;
+    const mir = nMade++ % 2 === 1, anims = mir ? src.mirrored : src.animations;   // every other person does the moves left-handed
     const root = SkeletonUtils.clone(src.scene);
     const px = x + rnd(-0.16, 0.16), pz = z + rnd(-0.16, 0.16);                                   // not on exact marks
     root.position.set(px, 0, pz);
@@ -1369,14 +1445,19 @@ async function loadCrowd() {
     const p = { root, mixer, actions, fadeMaterials, fade: reducedMotion ? 1 : 0, hand, handL, armL, armR, spread: 0, head: bone(/^(head|mixamorigHead)$/i), chest: bone(/^(chest|mixamorigSpine2)$/i), loop: null, loopName: null, busy: false,
       bias: rnd(-10, 10), offset: rnd(-0.5, 0.5), slow: Math.random() < 0.3, phase: (i * 3 + Math.floor(rnd(0, 2))) % 16, /* each a little off the beat, from their own place in the move */ home: new THREE.Vector3(px, 0, pz), face, yaw: 0, yawTarget: 0, seed: rnd(0, 100),
       style: star ? star.style : pick(STYLES), dances: DANCES.filter((d) => actions[d] && (d !== 'dance' || anims.some((c) => c.name === d && c.duration > 3))), dance: null, /* the old hand-made 'dance' is a stiff side-to-side shuffle: only the mocap one is kept */ phrase: -1, hold: null, nextThink: rnd(2, 8), look: null, props: {},
-      rig: rigBones(root), groove: 0, jump: 0, surge: 0, up: 0, raise: null, jumpUntil: -1, surgeUntil: -1, lag: rnd(-0.05, 0.09), energy: rnd(0.65, 1.2), rate: rnd(0.95, 1.05) };
+      rig: rigBones(root), groove: 0, jump: 0, surge: 0, up: 0, raise: null, jumpUntil: -1, surgeUntil: -1, lag: rnd(-0.13, 0.17), off: Math.random() < 0.22 ? 0.5 : 0, half: 1, energy: rnd(0.65, 1.2), rate: rnd(0.95, 1.05), mir,
+      // how this person moves: how much they dip, lean, twist and nod, which way first, how they stand and carry their arms
+      own: { dip: rnd(0.4, 1.3), side: rnd(0.2, 1.3), twist: rnd(0.2, 1.5), nod: rnd(0.3, 1.5), way: Math.random() < 0.5 ? 1 : -1, slow: Math.random() < 0.4 ? 0.5 : 1, late: rnd(0.08, 0.24), stoop: rnd(-0.03, 0.07), roll: rnd(-0.03, 0.03), arms: rnd(-0.1, 0.16), loose: rnd(0.5, 1.3),
+        hop: rnd(0.55, 1.25), hopHalf: Math.random() < 0.35, wide: rnd(0.55, 1.35), high: rnd(0.75, 1.05), bend: rnd(0, 0.45), uneven: rnd(-0.35, 0.35), wave: rnd(0.4, 1.3), ph: rnd(0, 1), quick: rnd(0.7, 1.4) },
+      gaze: { yaw: 0, up: 0, toYaw: 0, toUp: 0, next: 0, at: 1 } };
     p.sex = star ? star.sex || 'm' : pick(['m', 'f']);
     p.dances = p.dances.filter((d) => d !== (p.sex === 'f' ? 'dance' : 'dance2')); // the wide hip-hop bounce is the lads', the hip-swinging house move the girls'
-    p.dance = pick(p.dances.includes('dance4') ? ['dance4', ...p.dances] : p.dances);   // the two-step is the favourite, but not everyone starts on it
+    p.dances = p.dances.filter((d) => p.sex === 'f' || (d !== 'dance8' && d !== 'dance9'));
+    p.dance = chooseDance(p, 125) || pick(p.dances);
     const firstDance = p.actions[p.dance] || p.actions.idle;
     if (firstDance) {
       firstDance.setLoop(THREE.LoopRepeat, Infinity);
-      firstDance.play(); firstDance.time = Math.random() * firstDance.getClip().duration;
+      blendTo(p, firstDance, 0.1); firstDance.time = Math.random() * firstDance.getClip().duration;
       mixer.update(0); p.loop = firstDance; p.loopName = p.dance || 'idle';
     }
     p.startupUntil = clock.elapsedTime + 2.5;
@@ -1711,7 +1792,8 @@ function updatePovCam(t) {
   const side = cycle % 2 ? -1 : 1;
   const sway = Math.sin(elapsed * 1.25) * 0.012 + Math.sin(elapsed * 0.73) * 0.006;
   const bob = Math.sin(elapsed * 1.25 + 0.8) * 0.008;
-  camera.position.set(0.05 + sway, 1.68 + bob, -3.8);
+  camera.position.set(0.45 + sway,   // a gap in the crowd, so the DJ is in view
+    1.68 + bob, -3.8);
   camera.lookAt(side * 3.2 * glance, 1.5 + bob * 0.3, -0.5 - 3.0 * glance);
 }
 window.addEventListener('cc-clubzoom', (e) => { clubZoom = e.detail; aimCamera(); });
@@ -2719,113 +2801,157 @@ async function loadDj() {
   resize();
   setTimeout(() => setCamView(camView));
   const mixer = new THREE.AnimationMixer(root), actions = {};
-  for (const clip of src.animations) actions[clip.name] = mixer.clipAction(clip);
-  {   // the robot has the crowd's moves, not a DJ's: work the decks with the two-step, hype on drops, put its hands up and clap now and then
-    const A = { ...actions };
-    for (const k of Object.keys(actions)) delete actions[k];
-    Object.assign(actions, { play: A.dance4 || A.dance, idle: A.idle, hype: A.hype || A.dance2, wave: A.handsup || A.cheer, kiss: A.clap || A.cheer });
-    for (const k of Object.keys(actions)) if (!actions[k]) delete actions[k];
-  }
-  for (const n of ['wave', 'hype', 'kiss']) if (actions[n]) { actions[n].setLoop(THREE.LoopOnce); actions[n].clampWhenFinished = true; }
-  dj = { root, mixer, actions, now: null, busy: false, next: 8, drop: brain.lastDrop };
+  // its legs and hips dance the crowd's own grooves (fitted to its skeleton); what its hands, body and head do is in djBody
+  const moves = await movesReady().catch((e) => { console.warn('dj moves', e); return null; });
+  for (const clip of moves ? djClips(root, moves.animations, moves.scene) : src.animations) if (['idle', 'dance3', 'dance4', 'dance5'].includes(clip.name)) actions[clip.name] = mixer.clipAction(clip);
+  dj = { root, mixer, actions, now: null, drop: brain.lastDrop };
   {   // give it the Club Cloud head: glass dome, the logo's two C's and the LED face
     let head = null; root.traverse((o) => { if (o.isBone && /^(head|mixamorigHead)$/i.test(o.name)) head = o; });
     root.updateMatrixWorld(true);
     if (head) { dj.pseudo = { root, head }; dj.pseudo.robot = buildRobotHead(head, dj.pseudo, true); }
     dj.rig = rigBones(root); dj.hands = { L: djHand(-1), R: djHand(1) };
+    root.traverse((o) => { const m = o.isBone && o.name.match(/(Left|Right)Hand(Index|Middle|Ring|Pinky)[123]$/); if (m) { dj.hands[m[1][0]].fingers.push(o); dj.rig.list.push(o); } });
   }
-  mixer.addEventListener('finished', (e) => {
-    const back = brain.playing ? 'play' : 'idle';
-    e.action.crossFadeTo(actions[back].reset().setEffectiveWeight(1).play(), 0.4, false);
-    dj.now = back; dj.busy = false;
-  });
   aimCamera();
 }
-// Where the robot's hands go on the controller (metres in the room; x is mirrored for the right hand). It faces the crowd, so its left is the room's -x.
-const DJ_SPOTS = { jog: [0.3, -0.47], pitch: [0.43, -0.4], eq: [0.07, -0.52], fader: [0.07, -0.42], cross: [0.03, -0.36] };
-const djHand = (sgn) => ({ sgn, spot: 'jog', pos: new THREE.Vector3(sgn * 0.3, BOOTH.tableY + 0.075, -0.47), next: 0, air: false, cue: false });
-const _d1 = new THREE.Vector3(), _d2 = new THREE.Vector3(), _d3 = new THREE.Vector3();
-// The robot actually works the booth. Its hands stay on the controller while its body grooves: nudging a jog wheel, riding a fader, turning an EQ,
-// a hand to the headphone to cue the next tune, a fist in the air when the room is up, and one arm slowly rising through a build.
-// Its head nods on the kick, looks down at the decks and comes up to read the crowd.
+// The crowd's grooves on the robot's skeleton: the same turns, with the hips fitted to the way its bones were built and to its leg length.
+function djClips(root, clips, crowd) {
+  const by = {}; root.traverse((o) => { if (o.isBone) by[o.name] = o; });
+  const hips = by.mixamorigHips, foot = by.mixamorigLeftFoot; if (!hips || !foot) return [];
+  root.updateMatrixWorld(true); const s = root.scale.x, y0 = root.position.y, ankle = (foot.getWorldPosition(new THREE.Vector3()).y - y0) / s, leg = (hips.getWorldPosition(new THREE.Vector3()).y - y0) / s - ankle;
+  const inv = hips.parent.getWorldQuaternion(new THREE.Quaternion()).premultiply(root.getWorldQuaternion(new THREE.Quaternion()).invert()).invert(), q = new THREE.Quaternion(), v = new THREE.Vector3();
+  // its foot bones were drawn at another slant, so feet are matched by how flat the sole is, not by the bone
+  const turn = (o, top) => { const q = new THREE.Quaternion(); for (; o && o !== top; o = o.parent) q.premultiply(o.quaternion); return q; }, fix = {};
+  for (const s of ['Left', 'Right']) for (const b of ['Foot', 'ToeBase']) { const a = crowd.getObjectByName('mixamorig' + s + b), z = by['mixamorig' + s + b]; if (a && z) fix['mixamorig' + s + b] = turn(a, crowd).invert().multiply(turn(z, root)); }
+  return clips.map((c) => new THREE.AnimationClip(c.name, c.duration, c.tracks.map((tr) => {
+    const f = fix[tr.name.split('.')[0]];
+    if (f) { const n = tr.clone(), up = tr.name.includes('ToeBase') ? fix[tr.name.split('.')[0].replace('ToeBase', 'Foot')].clone().invert() : null, a = n.values;
+      for (let k = 0; k < a.length; k += 4) { q.fromArray(a, k).multiply(f); if (up) q.premultiply(up); q.toArray(a, k); } return n; }
+    if (!/Hips\./.test(tr.name)) return tr;
+    const n = tr.clone(), a = n.values;
+    if (tr.name.endsWith('.position')) for (let k = 0; k < a.length; k += 3) v.set(a[k] * leg * 0.4, a[k + 1] * leg + ankle, a[k + 2] * leg * 0.4).applyQuaternion(inv).toArray(a, k);   // it stays at the desk
+    else for (let k = 0; k < a.length; k += 4) q.fromArray(a, k).premultiply(inv).toArray(a, k);
+    return n;
+  })));
+}
+// Where the robot's hands go on the controller (metres in the room; x is mirrored for the right hand). It faces the crowd, so its left is the room's -x, and deck 1 is on its left.
+const DJ_SPOTS = { jog: [0.3, -0.47], pitch: [0.43, -0.4], play: [0.21, -0.36], eq: [0.07, -0.52], knob: [0.09, -0.6], fader: [0.07, -0.42], cross: [0.03, -0.36], edge: [0.4, -0.3] };
+const djHand = (sgn) => ({ sgn, pos: new THREE.Vector3(sgn * 0.3, BOOTH.tableY + 0.075, -0.47), vel: new THREE.Vector3(), beat: new THREE.Vector3(), curl: 0.2, fingers: [] });
+const _d1 = new THREE.Vector3(), _d2 = new THREE.Vector3(), _d3 = new THREE.Vector3(), _d4 = new THREE.Vector3();
+const hash = (n) => fr(Math.sin(n * 127.1) * 43758.5453);
+// What the DJ is doing: a job at a time, both hands working together, a few bars each. The music picks it: hands go up through a build, both arms throw on the
+// drop, and if a fader or a deck is really being moved in the app the robot's hand goes to it.
+const DJ_JOBS = { mix: [8, 16], cue: [8, 16], jog: [4, 8], knob: [8, 16], read: [6, 12], pump: [8, 8], clap: [8, 8], point: [4, 6] };
+function djJob(t, b, playing, build) {
+  const J = dj.job || (dj.job = { name: 'rest', until: 0, side: 1, from: b, n: 0 }), c = cc();
+  const go = (name, beats, side) => { Object.assign(J, { last: J.name, name, from: b, until: b + beats, side: side ?? (Math.random() < 0.5 ? 1 : -1), n: J.n + 1 }); };
+  if (Math.abs(b - (dj.beat ?? b)) > 4) J.until = b;                       // the tune was changed or skipped
+  dj.beat = b;
+  if (brain.lastDrop !== dj.drop) { dj.drop = brain.lastDrop; if (playing && light.style !== 'chill') { go('drop', 8); return J; } }
+  if ((brain.talk || 0) > 0.5) { if (J.name !== 'mic') go('mic', 4, 1); J.until = b + 1; return J; }
+  if (!playing) { if (J.name !== 'rest') go('rest', 4); J.until = b; return J; }
+  if (build) { if (J.name !== 'build' && J.name !== 'drop') go('build', 4); if (J.name === 'build') J.until = b + 0.5; if (J.name !== 'drop') return J; }
+  // a real hand on the real mixer
+  if (c && c.decks && !remote.on) {
+    const seen = dj.seen || (dj.seen = []);
+    c.decks.forEach((d, i) => { const g = d.loaded ? c.chanGain(i) : 0, o = seen[i] || (seen[i] = { g, on: d.playing }), side = i % 2 ? 1 : -1;
+      if (Math.abs(g - o.g) > 0.02 && J.name !== 'drop') { if (J.name !== 'ride') go('ride', 3, side); J.until = b + 3; }
+      else if (d.playing !== o.on && J.name !== 'drop') go('tap', 3, side);
+      o.g += (g - o.g) * 0.2; o.on = d.playing; });
+  }
+  if (b < J.until) return J;
+  const hot = brain.hype > 60 && light.style !== 'chill', w = { mix: 3, cue: 2.4, jog: 1.3, knob: 1.6, read: 1.8, pump: hot ? 1.3 : 0, clap: hot ? 0.8 : 0, point: hot ? 0.7 : 0.2 };
+  delete w[J.name]; if (['pump', 'clap', 'point', 'drop'].includes(J.name)) { w.pump = w.clap = w.point = 0; }      // back to work after showing off
+  let x = Math.random() * Object.values(w).reduce((a, y) => a + y, 0), name = 'mix'; for (const k in w) if ((x -= w[k]) <= 0 && w[k] > 0) { name = k; break; }
+  const [lo, hi] = DJ_JOBS[name]; go(name, (Math.random() < 0.5 ? lo : hi) + (1 - fr(b)));
+  if (name === 'clap') dj.kissAt = t + 1.4;                                 // the crowd joins in
+  return J;
+}
 function djBody(dt, t) {
   const g = dj.rig; if (!g || !g.armL || !g.armR) return;
-  const ez = (cur, to, rate) => cur + (to - cur) * Math.min(1, dt * rate);
-  dj.work = ez(dj.work || 0, dj.busy ? 0 : 1, dj.busy ? 7 : 3);
-  const w = dj.work * dj.work * (3 - 2 * dj.work);
-  const playing = brain.playing, b = lastBeats != null ? lastBeats : t * 2.07;
-  const hit = playing ? Math.pow(1 - fr(b), 2.2) : 0, late = playing ? Math.pow(1 - fr(b - 0.14), 2.2) : 0, sway = playing ? Math.sin(b * Math.PI * 0.5) : 0;
-  const build = playing && brain.lowSince > 2.5 && light.style !== 'chill';
-  if (t > (dj.lookNext || 0)) { dj.lookNext = t + rnd(5, 11); dj.lookUntil = Math.random() < 0.45 ? t + rnd(1.8, 3.5) : 0; dj.lookYaw = rnd(-0.5, 0.5); }
-  dj.up = ez(dj.up || 0, t < dj.lookUntil || build ? 1 : 0, 3.5);
-  dj.cue = ez(dj.cue || 0, dj.hands.L.cue ? 1 : 0, 5);
-  // body first, so the shoulders are where they will be when the hands are placed
-  dj.root.position.y = BOOTH.riser - 0.02 * hit * w;
-  if (g.spine) g.spine.rotateX((0.1 - 0.06 * dj.up + 0.03 * hit) * w);
-  if (g.chest) { g.chest.rotateX(0.05 * hit * w); g.chest.rotateZ(sway * 0.03 * w); }
-  if (g.neck) g.neck.rotateX(0.05 * late * w);
+  const playing = brain.playing, chill = light.style === 'chill', b = lastBeats != null ? lastBeats : t * 2.07, build = playing && !chill && brain.lowSince > 2.5;
+  const J = djJob(t, b, playing, build), age = b - J.from, S = J.side, ez = (k, to, rate) => (dj[k] = (dj[k] || 0) + (to - (dj[k] || 0)) * (1 - Math.exp(-dt * rate)));
+  const beatOn = playing ? 1 : 0, hit = beatOn * thump(b, 2), late = beatOn * thump(b - 0.13, 2), sway = beatOn * Math.sin(b * Math.PI * 0.5), bar = Math.floor(b / 4), big = J.name === 'drop' || J.name === 'pump' || J.name === 'clap';
+  const lift = build ? THREE.MathUtils.clamp((brain.lowSince - 2.5) / 7, 0, 1) : 0, voice = extEars.voice || 0;
+  // where it looks and how it holds itself for this job. bend: over the decks; turn and lean: towards the hand that is working; up: eyes on the crowd
+  let bend = 0.15, turn = 0, lean = 0, up = 0, lookX = 0, tilt = 0;
+  if (J.name === 'cue') { bend = 0.24; turn = S * 0.16; lean = S * 0.05; lookX = S * 0.35; tilt = -S * 0.26; up = fr(age / 8) > 0.75 ? 0.8 : 0; }
+  else if (J.name === 'jog') { bend = 0.24; turn = S * 0.2; lean = S * 0.06; lookX = S * 0.4; }
+  else if (J.name === 'mix' || J.name === 'ride' || J.name === 'tap') { bend = 0.19; turn = S * 0.07; lookX = S * 0.12; up = J.name === 'mix' && hash(bar + J.n) > 0.68 ? 0.85 : 0; }
+  else if (J.name === 'knob') { bend = 0.12; turn = -S * 0.08; lean = -S * 0.05; lookX = S * 0.1; up = fr(age / 8) > 0.5 ? 0.9 : 0; }
+  else if (J.name === 'read') { bend = 0.04; up = 1; lookX = Math.sin(age * 0.55 + J.n) * 0.75; turn = lookX * 0.18; }
+  else if (J.name === 'build') { bend = 0.12 - 0.22 * lift; up = 0.4 + 0.6 * lift; lookX = 0.25 * Math.sin(b * 0.4); turn = S * 0.1; }
+  else if (J.name === 'mic') { bend = 0; up = 1; lookX = 0.45 * Math.sin(t * 0.6); turn = lookX * 0.25; }
+  else if (big) { bend = -0.03; up = 1; lookX = 0.35 * Math.sin(b * 0.35); turn = J.name === 'pump' ? S * 0.14 : 0; }
+  else if (J.name === 'point') { bend = 0.05; up = 1; lookX = S * 0.5; turn = S * 0.2; }
+  else { bend = 0.05; up = 0.7; lookX = 0.4 * Math.sin(t * 0.25); }
+  ez('bend', bend, 3.2); ez('turn', turn, 3); ez('lean', lean, 3); ez('up', up, 4); ez('lookX', lookX, 3.5); ez('tilt', tilt, 4); ez('big', big ? 1 : 0, 5); ez('hop', J.name === 'drop' && age < 7 ? 1 : 0, 6);
+  // weight from foot to foot, knees soft on the kick, hopping on a drop; the shoes stay put
+  const live_ = playing ? (chill ? 0.5 : 0.75 + 0.45 * dj.big) : 0.12;
+  dj.root.position.y = BOOTH.riser + Math.max(0, Math.sin(fr(b) * Math.PI)) * 0.07 * dj.hop;
+  if (g.legL && g.footL) plantFeet(dj, sway * 0.045 * live_ - dj.lean * 0.5, -0.038 * hit * live_ - 0.02 * Math.max(0, dj.bend), sway * 0.05 * live_);
+  if (g.spine) { g.spine.rotateX(dj.bend * 0.55 + 0.03 * hit * live_); g.spine.rotateY(-dj.turn * 0.4); g.spine.rotateZ(dj.lean * 0.6 - sway * 0.02 * live_); }
+  if (g.chest) { g.chest.rotateX(dj.bend * 0.45 + 0.055 * hit * live_); g.chest.rotateY(-dj.turn * 0.6 + Math.sin(b * Math.PI) * 0.045 * live_); g.chest.rotateZ(sway * 0.035 * live_); }
+  if (g.neck) g.neck.rotateX(0.05 * late * live_);
   if (g.head) {   // the head is pointed, not just tipped, so the dance underneath can't leave it looking off to one side
-    faceBone(g.head, _d1.set(dj.lookYaw * dj.up + sway * 0.06, -0.55 + 0.47 * dj.up, -1), 0.85 * w);
-    g.head.rotateX(0.11 * late * w); g.head.rotateZ(-0.24 * dj.cue * w);
+    faceBone(g.head, _d1.set(dj.lookX + sway * 0.05, -0.62 + 0.56 * dj.up, -1), 0.88);
+    g.head.rotateX(0.13 * late * live_); g.head.rotateZ(dj.tilt + sway * 0.05 * live_);
   }
-  const arms = [[dj.hands.L, g.armL, g.foreL, g.handL, g.midL], [dj.hands.R, g.armR, g.foreR, g.handR, g.midR]];
-  for (const [h, arm, fore, hand, mid] of arms) {
+  const deck = BOOTH.tableY + 0.075, spot = (sgn, name, out) => out.set(sgn * DJ_SPOTS[name][0], deck, DJ_SPOTS[name][1]);
+  for (const [h, arm, fore, hand, mid] of [[dj.hands.L, g.armL, g.foreL, g.handL, g.midL], [dj.hands.R, g.armR, g.foreR, g.handR, g.midR]]) {
     if (!arm || !fore || !hand) continue;
-    if (t > h.next) {
-      const r = Math.random();
-      h.air = false; h.cue = false; h.next = t + (playing ? rnd(1.5, 6) : rnd(5, 12));
-      if (playing && h.sgn < 0 && r < 0.14) { h.cue = true; h.next = t + rnd(2.5, 5); }                                   // left hand to the headphone
-      else if (playing && h.sgn > 0 && r < (brain.hype > 66 ? 0.2 : 0.07)) { h.air = true; h.next = t + rnd(2, 4); }      // right fist in the air
-      else h.spot = pick(Object.keys(DJ_SPOTS));
+    const s = h.sgn, mine = s === S, T = _d1, B = _d4.set(0, 0, 0); let speed = 8, curl = 0.25, high = false;     // T: where the hand belongs, B: how it moves on the beat around that
+    switch (J.name) {
+      case 'mix': { const k = hash(Math.floor(b / 4 + (s > 0 ? 0.5 : 0)) * 1.7 + s + J.n), at = mine ? (k < 0.55 ? 'cross' : 'fader') : (k < 0.6 ? 'eq' : 'knob'); spot(s, at, T);
+        if (at === 'cross') T.x += S * -0.05 + Math.sin(b * Math.PI / 8) * 0.07; else if (at === 'fader') T.z += Math.sin(b * Math.PI / 8 + 1) * 0.045; else { B.x = Math.sin(b * Math.PI / 2) * 0.008; curl = 0.6; } break; }
+      case 'ride': spot(s, mine ? 'fader' : 'eq', T); if (mine) { const c = cc(), i = S > 0 ? 1 : 0; T.z += 0.045 - 0.09 * (c && c.decks[i] ? c.chanGain(i) : 0.5); } speed = 12; break;
+      case 'tap': spot(s, mine ? 'play' : 'jog', T); if (mine) { T.y += age < 0.5 ? 0.05 : 0; speed = 14; } break;
+      case 'cue': if (mine) { spot(s, 'jog', T); const n = hash(Math.floor(b * 2) + J.n) > 0.45 ? 1 : 0; B.x = Math.sin(b * Math.PI * 2) * 0.03 * n; B.z = Math.cos(b * Math.PI * 2) * 0.018 * n; }                 // nudging the next tune into time
+        else if (g.head) { g.head.getWorldPosition(T); T.x += s * 0.2; T.y += 0.05; T.z -= 0.03; curl = 0.7; high = true; } break;                                                           // the other hand holds the headphone
+      case 'jog': if (mine) { spot(s, 'jog', T); const on = fr(b / 4) < 0.55 ? 1 : 0.15; B.x = Math.sin(b * Math.PI * 4) * 0.055 * on; B.z = Math.cos(b * Math.PI * 4) * 0.02 * on; } else { spot(s, 'cross', T); B.x = (fr(b * 2) < 0.5 ? 0.02 : -0.02); curl = 0.6; } break;   // a scratch, the other hand cutting the crossfader
+      case 'knob': if (mine) { spot(s, 'knob', T); T.y += 0.015 * Math.sin(b * Math.PI / 4); B.x = Math.sin(b * Math.PI / 4) * 0.012; curl = 0.75; } else { spot(s, 'jog', T); T.x += s * 0.05; } break;
+      case 'read': spot(s, mine ? 'fader' : 'edge', T); if (!mine) B.y = 0.018 * (1 - hit); break;                                                                                     // tapping the desk in time
+      case 'build': if (mine) { spot(s, 'knob', T); T.x += (s * 0.45 - T.x) * lift; T.y += (2.12 - T.y) * lift; T.z += (-0.3 - T.z) * lift; high = lift > 0.35; curl = 0.6 - 0.5 * lift; } else if (lift > 0.8) { T.set(s * 0.45, 1.95, -0.32); high = true; curl = 0.1; } else { spot(s, 'knob', T); B.x = Math.sin(b * Math.PI) * 0.01; curl = 0.75; } speed = 5; break;
+      case 'drop': T.set(s * (0.4 + 0.08 * Math.sin(b * 0.7 + s)), 2.06, -0.24); B.y = 0.13 * hit - 0.05; B.z = -0.16 * hit; high = true; curl = 1; speed = 16; break;
+      case 'pump': if (mine) { T.set(s * 0.36, 2.02, -0.26); B.y = 0.12 * hit - 0.05; B.z = -0.2 * hit; high = true; curl = 1; speed = 11; } else spot(s, 'fader', T); break;
+      case 'clap': { const open = Math.pow(Math.abs(Math.sin(b * Math.PI * (chill ? 0.5 : 1))), 0.7); T.set(s * 0.055, 2.1, -0.3); B.x = s * 0.24 * open; B.y = -0.06 * open; high = true; curl = 0.05; speed = 11; break; }  // hands together on every kick
+      case 'point': if (mine) { T.set(s * 0.52 + 0.1 * Math.sin(age * 0.8), 1.72, -0.66); B.y = 0.04 * hit; high = true; curl = 0.15; speed = 9; } else spot(s, 'fader', T); break;
+      case 'mic': if (mine && g.head) { g.head.getWorldPosition(T); T.x += s * 0.05; T.y += 0.07; T.z -= 0.27; high = true; curl = 1; } else { T.set(s * (0.42 + 0.12 * voice), 1.45 + 0.22 * voice + 0.05 * Math.sin(t * 1.9), -0.42); high = true; curl = 0.08; } speed = 7; break;   // a mic at its mouth, the other hand talking too
+      default: spot(s, mine ? 'edge' : 'fader', T); if (mine) T.x -= s * 0.03;
     }
-    const s = DJ_SPOTS[h.spot], high = h.air || (build && h.sgn > 0);
-    if (h.cue && g.head) { g.head.getWorldPosition(_d1); _d1.x += h.sgn * 0.2; _d1.y += 0.05; _d1.z -= 0.03; }
-    else if (high) _d1.set(h.sgn * 0.42, 2.1 + 0.1 * hit, -0.26 - (build ? 0 : 0.16 * hit));
-    else {
-      _d1.set(h.sgn * s[0], BOOTH.tableY + 0.075, s[1]);
-      if (!playing) { /* hands rest where they are */ }
-      else if (h.spot === 'jog') { _d1.x += Math.cos(b * Math.PI) * 0.035; _d1.z += Math.sin(b * Math.PI) * 0.035; }       // riding the platter
-      else if (h.spot === 'eq') _d1.x += Math.sin(t * 7 + h.sgn) * 0.006;                                                  // turning a knob
-      else _d1.z += Math.sin(t * 1.3 + h.sgn) * 0.03;                                                                      // riding a fader
+    // the hand has weight: it sets off, travels and settles, and lifts over the controls instead of sliding through them
+    const n = Math.max(1, Math.ceil(dt / 0.012)), k = dt / n; for (let i = 0; i < n; i++) { _d2.copy(T).sub(h.pos).multiplyScalar(speed * speed).addScaledVector(h.vel, -1.75 * speed); h.vel.addScaledVector(_d2, k); h.pos.addScaledVector(h.vel, k); }
+    h.beat.lerp(B.multiplyScalar(playing ? 1 : 0), 1 - Math.exp(-dt * 22));
+    const far = Math.hypot(h.pos.x - T.x, h.pos.z - T.z);
+    _d2.copy(h.pos).add(h.beat); if (!high) _d2.y = Math.max(deck - 0.005, _d2.y + Math.min(0.08, far * 0.4));
+    const air = THREE.MathUtils.smoothstep(_d2.y, 1.45, 1.75);
+    _d3.set(s * (0.7 + 0.25 * air), -0.75 + 0.6 * air, 0.55 - 0.3 * air); if (J.name === 'mic' && mine) _d3.set(s * 0.55, -1, -0.1);                                                                                                    // elbows down and back at the desk, out to the side when up
+    reach(arm, fore, hand, _d2, _d3, 1);
+    if (mid && air < 1) aimBone(hand, mid, _d3.set(-s * 0.15, -0.3, -1), 0.85 * (1 - air));                                                                                   // palm flat over the controls
+    if (mine && (J.name === 'mic' || (dj.mic && dj.mic.visible))) {   // the mic itself, in the fist and pointing at the mouth
+      if (!dj.mic) { const m = dj.mic = new THREE.Group(), black = new THREE.MeshStandardMaterial({ color: 0x15161a, roughness: 0.4, metalness: 0.6 });
+        const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.017, 0.013, 0.17, 14), black); stem.position.y = -0.03; const top = new THREE.Mesh(new THREE.SphereGeometry(0.029, 18, 12), new THREE.MeshStandardMaterial({ color: 0x9aa3ad, roughness: 0.35, metalness: 0.8 })); top.position.y = 0.07; m.add(stem, top); dj.root.parent.add(m); }
+      const m = dj.mic; if (m.parent !== dj.root.parent) dj.root.parent.add(m); m.visible = J.name === 'mic' && h.pos.distanceTo(T) < 0.3;
+      if (m.visible && mid) { mid.getWorldPosition(m.position); g.head.getWorldPosition(_d3); _d3.y += 0.17; _d3.z -= 0.08; m.quaternion.setFromUnitVectors(_d4.set(0, 1, 0), _d3.sub(m.position).normalize()); }
     }
-    const far = h.pos.distanceTo(_d1);
-    h.pos.lerp(_d1, 1 - Math.exp(-dt * 8));
-    _d2.copy(h.pos); _d2.y += Math.min(0.07, far * 0.35);                                                                  // lifts off the deck to move across it
-    const up = _d2.y > 1.6;
-    if (up) _d3.set(h.sgn * 0.9, -0.1, 0.25); else _d3.set(h.sgn * 0.7, -0.75, 0.55);                                       // elbows out, down and back
-    reach(arm, fore, hand, _d2, _d3, w);
-    if (mid && !up) aimBone(hand, mid, _d3.set(-h.sgn * 0.15, -0.3, -1), w * 0.85);                                        // palm flat over the controls
+    h.curl += (curl - h.curl) * (1 - Math.exp(-dt * 9)); for (const f of h.fingers) f.rotateX(h.curl * 1.15);
   }
 }
-function djPlay(name, fade = 0.35) {
-  const next = dj.actions[name]; if (!next) return;
-  next.reset().setEffectiveWeight(1).play();
-  if (dj.now && dj.now !== name) dj.actions[dj.now].crossFadeTo(next, fade, false);
-  dj.now = name;
-}
-// she works the decks, and every so often waves or hypes the crowd, or turns round and blows a kiss to the camera
 function updateDj(dt, t) {
   if (!dj) return;
-  if (!dj.busy) {
-    if (brain.lastDrop !== dj.drop) { dj.drop = brain.lastDrop; dj.busy = true; djPlay('hype'); }
-    else if (brain.playing && t > dj.next) {
-      dj.next = t + rnd(12, 25);
-      const r = Math.random();
-      const move = r < 0.5 ? 'wave' : r < 0.78 ? 'hype' : 'kiss';
-      if (move === 'kiss') dj.kissAt = t + 1.4; // the crowd reacts once she's turned round
-      dj.busy = true; djPlay(move);
-    } else {
-      const want = brain.playing ? 'play' : 'idle';
-      if (dj.now !== want) djPlay(want, 0.5);
-    }
+  // legs: a small groove most of the time, a two-step now and then, always on the beat
+  const b = lastBeats, chill = light.style === 'chill', want = !brain.playing ? 'idle' : chill || b == null ? 'dance5' : ['dance5', 'dance4', 'dance5', 'dance3'][((Math.floor(b / 32) % 4) + 4) % 4];
+  const next = dj.actions[want] || dj.actions.dance4 || dj.actions.idle;
+  if (next && dj.now !== next) {
+    const cb = CLIP_BEAT[want], seen = blendTo(dj, next, 1.2); if (!seen && cb && b != null) next.time = (cb[1] + fr(b) * 60 / cb[0]) % next.getClip().duration;
+    dj.now = next;
   }
-  if (dj.pseudo && dj.now === 'play' && lastBeats != null && dj.actions.play) {   // the robot's two-step stays on the beat
-    const a = dj.actions.play, dur = a.getClip().duration, bars = dur > 3 ? 16 : 2;
-    a.time = (((((lastBeats % bars) + bars) % bars) / bars) * dur); a.timeScale = 0;
-  } else if (dj.pseudo && dj.actions.play) dj.actions.play.timeScale = 1;
-  rigRestore(dj.rig);
+  if (next) { const cb = CLIP_BEAT[want]; let k = 1;
+    if (cb && brain.playing) { const half = chill || curBpm / cb[0] > 1.52 ? 2 : 1; k = curBpm / cb[0] / half; if (b != null) k *= 1 + THREE.MathUtils.clamp((fr(b / half - (next.time - cb[1]) * cb[0] / 60 + 0.5) - 0.5) * 0.7, -0.2, 0.2); }
+    next.timeScale = THREE.MathUtils.clamp(k, 0.4, 1.6); }
+  rigRestore(dj.rig); poseBefore(dj);
   dj.mixer.update(dt);
-  rigSave(dj.rig);
+  rigSave(dj.rig); poseAfter(dj, dt);
   djBody(dt, t);
   if (dj.pseudo) updateRobot(dj.pseudo, t, lastKick);
   if (camView === 'booth') djRenderer.render(djScene, camera);
