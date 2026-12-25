@@ -23,7 +23,7 @@ RULE = {  # which pixels are the top, the bottom, the hair
  'rumba': (body & blue & (y > 1.0), body & blue & (y <= 1.0), None),
  'patrycja': (body & (y > 1.14) & (y < 1.4) & (s < .16) & (v > .5), body & (foot < .5) & (y > .1) & (y < 1.12) & (arm < .5) & (h > 150) & (h < 300), 'hair'),
  'eric': ((body & (y > .98) & (v > .45) & (s < .25)) | (cuff & (y > .7)), body & (foot < .5) & (y > .1) & (v < .4) & (s < .5), None),
- 'nathan': (body & (y > .88) & (h > 170) & (h < 290) & (v > .5) & (s < .4), body & (foot < .5) & (y > .1) & (y < 1.0) & (v <= .5) & ((h > 170) | (s < .15)), None),
+ 'nathan': (body & (y > .98) & (h > 170) & (h < 290) & (v > .5) & (s < .4), body & (foot < .5) & (y > .1) & (y < 1.0) & (v <= .5) & ((h > 170) | (s < .15)), None),
  'manuel': (body & (y > .78) & (s < .17), body & (foot < .5) & (y > .1) & (y < .92) & (h > 170) & (h < 290) & (s >= .17), None),
  'mike': (body & (y > .84) & (v < .4) & ~(skin & (v > .25)), body & (y > .84) & (h > 180) & (h < 250) & (s > .3) & (v > .35), None),
  'mixed': (body & (y > .88) & (s < .16), body & (foot < .5) & (y > .1) & (y < .97) & (h > 90) & (h < 250) & (s >= .12), None)}
@@ -32,13 +32,20 @@ SETS = {  # each outfit: top, bottom, hair (None keeps the original)
  'claudia': [((.07, .07, .085), (.07, .07, .085), None), ((.62, .10, .20), (.10, .10, .13), None)],
  'sophia': [((.08, .08, .10), None, None), ((.10, .36, .30), (.08, .08, .10), None)],
  'rumba': [((.62, .05, .09), (.62, .05, .09), None), ((.08, .08, .095), (.08, .08, .095), None)],
- 'patrycja': [((.07, .07, .085), None, None), ((.80, .32, .50), (.09, .09, .11), None)],
+ 'patrycja': [((.07, .07, .085), None, None), ((.80, .32, .50), None, None)],
  'eric': [((.09, .09, .11), None, None)], 'nathan': [((.08, .08, .095), None, None)], 'manuel': [((.86, .86, .85), (.10, .10, .125), None)],
  'mike': [((.36, .37, .40), (.85, .85, .84), None)], 'mixed': [((.09, .09, .11), (.13, .19, .34), None), ((.85, .85, .84), (.11, .11, .13), None)]}
 L = im @ [.2126, .7152, .0722]; top, bot, hair = RULE[name]
+def tidy(m):                                                      # drop stray specks that are another garment, and fill pinholes in this one
+    from scipy.ndimage import label
+    if m is None or not m.any(): return m
+    k, n = label(m); c = np.bincount(k.ravel()); c[0] = 0; m = (c > max(60, .012 * c.sum()))[k]
+    k, n = label(hit & ~m); c = np.bincount(k.ravel()); c[0] = 1 << 30; return m | (hit & (c < SZ * SZ * 1.2e-4)[k])
+if name == 'patrycja': bot = bot | (hit & (foot < .5) & (y > .13) & (y < 1.085) & ((leg > .35) | (body & (arm < .25))))   # her picture is cut into hundreds of little pieces, so go by place on the body
+else: top, bot = tidy(top), tidy(bot)
 if hair is not None: hair = hit & (y > 1.1) & (hand < .4) & (arm < .75) & (h > 25) & (h < 75) & (s > .06) & (s < .5) & ((y > 1.62) | (np.abs(F[..., 0]) > .065) | (F[..., 2] < -.0))
 from scipy.ndimage import distance_transform_edt, binary_erosion
-far, near = distance_transform_edt(~binary_erosion(hit, iterations=3), return_indices=True); own = (far > 7) & hit; near[0][own], near[1][own] = np.nonzero(own)   # the nearest pixel well inside a piece of cloth: edges and gaps copy it, so no pale lines at the seams (tiny pieces, like eyes, keep their own)
+far, near = distance_transform_edt(~binary_erosion(hit, iterations=3), return_indices=True); own = (far > (0 if name == 'patrycja' else 7)) & hit; near[0][own], near[1][own] = np.nonzero(own)   # the nearest pixel well inside a piece of cloth: edges and gaps copy it, so no pale lines at the seams (tiny pieces, like eyes, keep their own)
 def soft(m):
     k = Image.fromarray((m * 255).astype(np.uint8)).filter(ImageFilter.MedianFilter(5)).filter(ImageFilter.MaxFilter(9)).filter(ImageFilter.MinFilter(9))
     return np.array(Image.fromarray(np.array(k)[near[0], near[1]]).filter(ImageFilter.GaussianBlur(1.0))).astype(np.float32)[..., None] / 255

@@ -9,9 +9,30 @@
 <meta property="og:title" content="Club Cloud DJ"><meta property="og:description" content="DJ in a virtual club and watch the crowd react to your mix.">
 <meta property="og:image" content="https://clubcloud.vip/og-image.png"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630"><meta property="og:image:alt" content="The Club Cloud logo">
 <meta name="twitter:card" content="summary_large_image"><meta name="twitter:title" content="Club Cloud DJ"><meta name="twitter:description" content="DJ in a virtual club and watch the crowd react to your mix."><meta name="twitter:image" content="https://clubcloud.vip/og-image.png">
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&family=Barlow+Semi+Condensed:wght@400;500;600;700&display=swap">
+<script type="importmap">{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.178.0/build/three.module.min.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.178.0/examples/jsm/", "@sparkjsdev/spark": "https://cdn.jsdelivr.net/npm/@sparkjsdev/spark@0.1.10/dist/spark.module.js" } }</script>
+<!-- the 3D engine: asked for straight away, all at once, instead of one file discovering the next -->
+<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.178.0/build/three.module.min.js" crossorigin>
+<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.178.0/build/three.core.min.js" crossorigin>
+<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.178.0/examples/jsm/lines/LineMaterial.js" crossorigin>
+<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.178.0/examples/jsm/lines/LineSegments2.js" crossorigin>
+<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.178.0/examples/jsm/lines/LineSegmentsGeometry.js" crossorigin>
+<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.178.0/examples/jsm/loaders/GLTFLoader.js" crossorigin>
+<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.178.0/examples/jsm/postprocessing/EffectComposer.js" crossorigin>
+<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.178.0/examples/jsm/postprocessing/MaskPass.js" crossorigin>
+<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.178.0/examples/jsm/postprocessing/OutputPass.js" crossorigin>
+<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.178.0/examples/jsm/postprocessing/Pass.js" crossorigin>
+<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.178.0/examples/jsm/postprocessing/RenderPass.js" crossorigin>
+<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.178.0/examples/jsm/postprocessing/ShaderPass.js" crossorigin>
+<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.178.0/examples/jsm/postprocessing/UnrealBloomPass.js" crossorigin>
+<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.178.0/examples/jsm/shaders/CopyShader.js" crossorigin>
+<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.178.0/examples/jsm/shaders/LuminosityHighPassShader.js" crossorigin>
+<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.178.0/examples/jsm/shaders/OutputShader.js" crossorigin>
+<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.178.0/examples/jsm/utils/BufferGeometryUtils.js" crossorigin>
+<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.178.0/examples/jsm/utils/SkeletonUtils.js" crossorigin>
 <style>
 /* Layout: one fixed app surface (rotated to landscape on portrait phones) holding the zoom tabs and the
    hardware stage, which is drawn in the reference photo's pixel space and scaled to fit. */
@@ -513,8 +534,7 @@ canvas.cv { position: absolute; pointer-events: none; }
 <script src="app.js?v=133"></script>
 <script>/* ?mute: run the whole club silently (the sound still flows, so the crowd and lights react; only the speakers are cut) */
 if (/[?&]mute\b/.test(location.search)) { const orig = AudioNode.prototype.connect; AudioNode.prototype.connect = function (dest, ...a) { if (dest instanceof AudioDestinationNode) { const c = dest.context; if (!c.__mute) { c.__mute = c.createGain(); c.__mute.gain.value = 0; orig.call(c.__mute, dest); } orig.call(this, c.__mute, ...a); return dest; } return orig.call(this, dest, ...a); }; }</script>
-<script type="importmap">{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.178.0/build/three.module.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.178.0/examples/jsm/", "@sparkjsdev/spark": "https://cdn.jsdelivr.net/npm/@sparkjsdev/spark@0.1.10/dist/spark.module.js" } }</script>
-<script type="module" src="club.js?v=211"></script>
+<script type="module" src="club.js?v=212"></script>
 <script type="module" src="chat.js?v=124"></script>
 <script type="module" src="billing.js?v=23"></script>
 <script type="module" src="record.js?v=4"></script>

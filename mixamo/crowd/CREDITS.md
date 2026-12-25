@@ -21,3 +21,6 @@ The downloaded models go in `mixamo/sketchfab/` (not in git, about 200 MB).
 2. `rig.py` (in Blender) gives a skeleton to the two people who came without one (patrycja, mixed).
 3. `extract.py` (in Blender) reads a person, `person.py` writes their `p_<name>.glb`.
 4. `outfits.py` dyes the clothes: `p_<name>_<number>.webp`.
+5. `pack.py` makes each finished .glb smaller to download (also used for `robot.glb`).
+
+Files in `cloud-club/models` are cached by browsers for a year: after changing one, bump its `?v=` in club.js.

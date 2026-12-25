@@ -10,7 +10,6 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import { SplatMesh, SplatEdit, SplatEditSdf, SplatEditSdfType, SplatEditRgbaBlendMode } from '@sparkjsdev/spark';
 import { screenMaterial, ledCopyMaterial } from './screen.js?v=10';
 import { createBeatTracker } from './beattrack.js?v=4';
 
@@ -42,6 +41,8 @@ const TIERS = {
 };
 // Mixamo clips have different lengths and should play at their authored speed.
 const BEAT_LOOPS = new Set();
+// the tempo each dance was performed at, and when (in seconds) the knees dip on the beat: used to put every step on the kick
+const CLIP_BEAT = { dance: [99.6, 0.582], dance2: [126.4, 0.944], dance3: [94, 0.65], dance4: [99, 0.491], dance5: [96.4, 0.586], dance6: [85.8, 0.172] };
 // where the crowd stands (x, z) — the DJ looks down -Z from the booth at z = 0
 // kept on the open floor: clear of the counter between the columns (z < -4.3) and the side tables (|x| > 2.2)
 const SPOTS = [[-1.2, -2.6], [0.1, -2.4], [1.25, -2.7], [-0.55, -3.3], [0.7, -3.35], [-2.1, -4.4], [1.9, -4.6], [-0.9, -5.4], [0.8, -5.9], [-2.0, -6.0],
@@ -490,7 +491,7 @@ function crowdMoments(t, playing) {
       // the room goes off: hands in the air, people jumping on the beat and pressing towards the booth
       if (light.style !== 'chill' || Math.random() < 0.25) {
         const wild = p.style === 'raver' ? 0.85 : p.style === 'chill' ? 0.4 : 0.65;
-        if (Math.random() < wild) setTimeout(() => raise(p, Math.random() < 0.6 ? 'both' : 'pump', rnd(5, 11)), rnd(0, 900));
+        if (Math.random() < wild) setTimeout(() => raise(p, pick(['both', 'both', 'both', 'pump', 'pump', 'phone']), rnd(5, 11)), rnd(0, 900));
         if (Math.random() < wild * 0.8) p.jumpUntil = t + rnd(4, 9);
         p.surgeUntil = t + rnd(8, 16);
       }
@@ -508,7 +509,7 @@ function crowdMoments(t, playing) {
   if (lasersOn && !crowdEvents.lasers) {
     for (const p of people) {
       if (p.robot) continue;
-      if (!has(p, 'handsup')) { if (Math.random() < (p.style === 'chill' ? 0.25 : 0.55)) setTimeout(() => { if (auto.laser) raise(p, Math.random() < 0.5 ? 'both' : 'point', rnd(4, 9)); }, rnd(150, 1400)); continue; }
+      if (!has(p, 'handsup')) { if (Math.random() < (p.style === 'chill' ? 0.25 : 0.55)) setTimeout(() => { if (auto.laser) raise(p, pick(['both', 'both', 'point', 'phone']), rnd(4, 9)); }, rnd(150, 1400)); continue; }
       const chance = p.style === 'chill' ? 0.3 : p.style === 'filmer' ? 0.35 : 0.75;
       if (Math.random() < chance) setTimeout(() => { if (auto.laser) holdFor(p, 'handsup', rnd(4, 9)); }, rnd(150, 1400));
     }
@@ -598,11 +599,12 @@ const fr = (x) => x - Math.floor(x);
 function rigBones(root) {
   const by = {}; root.traverse((o) => { if (o.isBone) by[o.name.replace(/^mixamorig:?/, '')] = o; });
   const g = { hips: by.Hips, spine: by.Spine, chest: by.Spine2, neck: by.Neck, head: by.Head, armL: by.LeftArm, armR: by.RightArm, foreL: by.LeftForeArm, foreR: by.RightForeArm,
-    handL: by.LeftHand, handR: by.RightHand, midL: by.LeftHandMiddle1, midR: by.RightHandMiddle1 };
+    handL: by.LeftHand, handR: by.RightHand, midL: by.LeftHandMiddle1, midR: by.RightHandMiddle1,
+    legL: by.LeftUpLeg, legR: by.RightUpLeg, shinL: by.LeftLeg, shinR: by.RightLeg, footL: by.LeftFoot, footR: by.RightFoot };
   g.list = Object.values(g).filter(Boolean); g.saved = null;
   return g;
 }
-function rigRestore(g) { if (g && g.saved) for (let i = 0; i < g.list.length; i++) g.list[i].quaternion.copy(g.saved[i]); }
+function rigRestore(g) { if (g && g.hipsAt) { g.hips.position.copy(g.hipsAt); g.hipsAt = null; } if (g && g.saved) for (let i = 0; i < g.list.length; i++) g.list[i].quaternion.copy(g.saved[i]); }
 function rigSave(g) { if (!g) return; g.saved ||= g.list.map(() => new THREE.Quaternion()); for (let i = 0; i < g.list.length; i++) g.saved[i].copy(g.list[i].quaternion); }
 // swing a bone so the line from it to its child points along dir (room space), by weight w
 function aimBone(bone, child, dir, w) {
@@ -642,6 +644,7 @@ function raiseArms(p, hit, side) {
   const arm = (sgn, a, f, h) => {
     if (!a || !f || !h) return;
     if (kind === 'point') { aimBone(a, f, room(sgn * 0.25, 0.5, 1), w); aimBone(f, h, room(sgn * 0.08, 0.55 + 0.3 * hit, 1), w); }
+    else if (kind === 'phone') { aimBone(a, f, room(sgn * 0.12, 0.05, 1), w); aimBone(f, h, room(-sgn * 0.22, 1, 0.42), w); }
     else if (kind === 'both') { aimBone(a, f, room(sgn * 0.42 + side * 0.3, 1, 0.2), w); aimBone(f, h, room(sgn * 0.12 + side * 0.5, 1, 0.1), w); }
     else { aimBone(a, f, room(sgn * 0.3, 1, 0.3), w); aimBone(f, h, room(sgn * 0.05, 1, 0.1 + 0.8 * hit), w); }
   };
@@ -664,11 +667,12 @@ function grooveBody(p, dt, t, beats, playing) {
   const amp = p.groove * p.energy * (0.5 + brain.hype / 120) * (chill ? 0.6 : rave ? 1.2 : 1);
   const hx = -p.home.x, hz = -p.home.z, hl = Math.hypot(hx, hz) || 1, push = 0.32 * p.surge;
   const yaw = p.face + p.yaw + Math.sin(t * 0.21 + p.seed) * 0.1, sx = side * 0.035 * amp;
-  p.root.rotation.set(0, yaw, side * 0.04 * amp);
+  p.root.rotation.set(0, yaw, 0);
   const hop = Math.max(0, Math.sin(fr(b) * Math.PI)) * 0.11 * p.jump;
-  p.root.position.set(p.home.x + Math.sin(t * 0.13 + p.seed) * 0.1 + hx / hl * push + Math.cos(yaw) * sx, hop - 0.03 * hit * amp * (1 - p.jump),
-    p.home.z + Math.cos(t * 0.11 + p.seed) * 0.1 + hz / hl * push - Math.sin(yaw) * sx);
+  p.root.position.set(p.home.x + Math.sin(t * 0.13 + p.seed) * 0.1 + hx / hl * push, hop,
+    p.home.z + Math.cos(t * 0.11 + p.seed) * 0.1 + hz / hl * push);
   if (!g) return;
+  if (amp > 0.01 && g.hips && g.footL && g.footR) plantFeet(p, sx, -0.04 * hit * amp * (1 - p.jump), side * 0.035 * amp);
   if (amp > 0.01) {
     if (g.spine) g.spine.rotateX(0.035 * hit * amp);
     if (g.chest) { g.chest.rotateX(0.06 * hit * amp); g.chest.rotateY(side * 0.07 * amp); }
@@ -676,6 +680,25 @@ function grooveBody(p, dt, t, beats, playing) {
     if (g.head) g.head.rotateX(0.09 * late * amp);
   }
   if (p.up > 0.01 && p.raise) raiseArms(p, hit, side);
+}
+
+// move the hips (sideways, down, and a little tilt) and bend the knees to suit, so the shoes stay exactly where the dance put them
+const _pf = [0, 1].map(() => ({ at: new THREE.Vector3(), q: new THREE.Quaternion(), pole: new THREE.Vector3() })), _kn = new THREE.Vector3(), _hp = new THREE.Vector3(), _fq = new THREE.Quaternion();
+function plantFeet(p, dx, dy, tilt) {
+  const g = p.rig, legs = [[g.legL, g.shinL, g.footL], [g.legR, g.shinR, g.footR]];
+  p.root.updateMatrixWorld(true);
+  legs.forEach(([up, shin, foot], i) => {
+    const f = _pf[i]; f.at.setFromMatrixPosition(foot.matrixWorld); foot.getWorldQuaternion(f.q);
+    _hp.setFromMatrixPosition(up.matrixWorld); _kn.setFromMatrixPosition(shin.matrixWorld);
+    f.pole.copy(_kn).sub(_hp.add(f.at).multiplyScalar(0.5)).multiplyScalar(6).add(_kn.set(Math.sin(p.root.rotation.y), 0, Math.cos(p.root.rotation.y)).multiplyScalar(0.35));   // the knee keeps bending the way it already bends
+  });
+  const s = p.root.scale.x;
+  g.hipsAt = (g.hipsAt || new THREE.Vector3()).copy(g.hips.position);
+  g.hips.position.x += dx / s; g.hips.position.y += dy / s; g.hips.rotateZ(tilt); g.hips.updateWorldMatrix(true, true);
+  legs.forEach(([up, shin, foot], i) => {
+    const f = _pf[i]; reach(up, shin, foot, f.at, f.pole, 1);
+    foot.parent.getWorldQuaternion(_fq); foot.quaternion.copy(_fq.invert().multiply(f.q));
+  });
 }
 
 let lastBeats = null, lastKick = 0;   // the beat this frame, for the DJ
@@ -725,7 +748,15 @@ function updatePeople(dt) {
       const dur = p.loop.getClip().duration, bars = (dur > 3 ? 16 : 2) * (light.style === 'chill' || p.slow ? 2 : 1);   // chill moves at half speed
       p.loop.time = (((((beats + p.phase + p.offset) % bars) + bars) % bars) / bars) * dur;
       p.loop.timeScale = 0;
-    } else if (p.loop) p.loop.timeScale = DANCES.includes(p.loopName) ? THREE.MathUtils.clamp(tempo / 124, 0.85, 1.2) * p.rate : 1;   // the moves follow the tempo
+    } else if (p.loop) {
+      const cb = CLIP_BEAT[p.loopName];
+      if (cb && playing) {
+        // step on the kick: play the move at the music's tempo, then nudge it until its dips land on the beat. Half time when that suits the tune or the person better.
+        let k = tempo / cb[0]; const half = k > 1.52 || light.style === 'chill' ? 2 : 1; k /= half;
+        if (beats != null) { const e = fr((beats + p.lag * 0.6) / half - (p.loop.time - cb[1]) * cb[0] / 60 + 0.5) - 0.5; k *= 1 + THREE.MathUtils.clamp(e * 0.7, -0.22, 0.22); }
+        p.loop.timeScale = THREE.MathUtils.clamp(k, 0.5, 1.6);
+      } else p.loop.timeScale = DANCES.includes(p.loopName) ? 0.9 * p.rate : p.loopName === 'hype' ? THREE.MathUtils.clamp(tempo / 110, 0.9, 1.25) : p.rate;
+    }
     rigRestore(p.rig);
     // undo last frame's breathing and head turn first, so they never pile up when no clip is writing these bones
     if (p.chest && p.chestQ) p.chest.quaternion.copy(p.chestQ);
@@ -759,7 +790,7 @@ function updatePeople(dt) {
       if (half !== p.robot.half) { p.robot.half = half; if (Math.random() < 0.35) sfx.servo(); }
     }
     const on = p.loopName;
-    if (p.props.phone) p.props.phone.visible = on === 'phone_film' || on === 'phone_check';
+    holdPhone(p);
     if (p.props.cup) p.props.cup.visible = on === 'drink';
   }
 }
@@ -777,11 +808,11 @@ function buildScene() {
   veil = new THREE.Mesh(new THREE.PlaneGeometry(4, 4), new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 1, depthTest: false, depthWrite: false, fog: false }));
   veil.position.z = -0.1; veil.renderOrder = 999; veil.visible = false; camera.add(veil); scene.add(camera);
   scene.add(new THREE.HemisphereLight(0x2a2f45, 0x050508, 0.35));
-  const front = new THREE.DirectionalLight(0x9fb0e6, 0.8); front.position.set(0, 3, 4); scene.add(front); // spill from the booth onto the crowd's faces
+  const front = crowdFront = new THREE.DirectionalLight(0x9fb0e6, 0.8); front.position.set(0, 3, 4); scene.add(front); // spill from the booth onto the crowd's faces
   // edge light from high at the back corners, in the show's colours: it picks people out from the dark room and from each other
   for (const x of [-6, 6]) { const l = new THREE.DirectionalLight(0xffffff, 0.8); l.position.set(x, 4, -10); l.target.position.set(0, 1, -4); scene.add(l, l.target); crowdRims.push(l); }
   if (USE_SPLAT) buildSplatVenue(); else buildRoom();
-  buildBooth();
+  buildBooth(); buildFloorShine(); buildShades();
   // moving heads on the truss throw beams through the haze; washes light the floor and crowd
   fx = new THREE.Scene(); fx.add(buildCo2(), buildLasers(), buildHaze());
   for (const z of [-2.6, -6.6]) for (let i = 0; i < 4; i++) {
@@ -860,7 +891,7 @@ function updateSideBars(beat, chill, strobe, dark, hit, drop, pulse, F) {
 const TRUSS_Y = 3.9;
 function buildRoom() {
   const { w, z0, z1, h } = ROOM, d = z0 - z1, zc = (z0 + z1) / 2;
-  const concrete = new THREE.MeshStandardMaterial({ color: 0x16171a, roughness: 0.28, metalness: 0.35 });
+  const concrete = new THREE.MeshStandardMaterial({ color: 0x16171a, roughness: 0.6, metalness: 0.25 });   // the shine on it comes from buildFloorShine
   const wall = new THREE.MeshStandardMaterial({ color: 0x0c0c0f, roughness: 0.92 });
   const panel = new THREE.MeshStandardMaterial({ color: 0x15151a, roughness: 1 });
   const black = new THREE.MeshStandardMaterial({ color: 0x060607, roughness: 0.8 });
@@ -1093,11 +1124,68 @@ function buildBooth() {
   scene.add(spot, spot.target);
 }
 
+// A polished dance floor. For every point on the floor this works out what a mirror would show there (the round screen, the glowing C's, the side screens and the bar)
+// and smears it the way worn concrete does. It is worked out from where things are, not by drawing the room twice, so it costs next to nothing.
+const shine = { uni: null };
+function buildFloorShine() {
+  const { w, z0, z1 } = ROOM, d = z0 - z1;
+  const u = shine.uni = { uTex: { value: screen.rt.texture }, uWhite: { value: new THREE.Color(0, 0, 0) }, uBlue: { value: new THREE.Color(0, 0, 0) }, uGain: { value: 1 }, uBar: { value: new THREE.Color(0.32, 0.17, 0.07) } };
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, d), new THREE.ShaderMaterial({
+    uniforms: u, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, fog: false,
+    vertexShader: 'varying vec3 vW; void main(){ vec4 q = modelMatrix * vec4(position, 1.0); vW = q.xyz; gl_Position = projectionMatrix * viewMatrix * q; }',
+    fragmentShader: `${NOISE_GLSL}
+      varying vec3 vW; uniform sampler2D uTex; uniform vec3 uWhite, uBlue, uBar; uniform float uGain;
+      vec3 seen(vec3 o, vec3 r, float soft){
+        if (r.z > 0.02) {                                                       // towards the stage
+          float tb = (-0.95 - o.z) / r.z; vec3 b = o + r * tb;
+          if (tb > 0.0 && b.y < 1.12 && abs(b.x) < 1.5) return vec3(0.0);        // the booth is in the way
+          float t = (1.68 - o.z) / r.z; vec3 h = o + r * t; vec2 c = vec2(-h.x, h.y - 2.32); float d = length(c), e = 0.05 + soft;
+          vec3 col = texture2D(uTex, 0.5 + c / 3.26).rgb * (1.0 - smoothstep(1.63 - e, 1.63 + e, d));
+          float ring = smoothstep(0.13 + e, 0.13 * 0.4, abs(d - 1.95)) * smoothstep(0.05, 0.1 + e, abs(c.x));
+          return col + (c.x < 0.0 ? uWhite : uBlue) * ring;
+        }
+        if (r.z < -0.02) {                                                      // towards the bar
+          vec3 h = o + r * ((-13.4 - o.z) / r.z);
+          return uBar * smoothstep(0.7, 0.2, abs(h.y - 1.45)) * smoothstep(3.1, 2.5, abs(h.x));
+        }
+        return vec3(0.0);
+      }
+      vec3 side(vec3 o, vec3 r){
+        if (abs(r.x) < 0.05) return vec3(0.0);
+        float s = sign(r.x); vec3 h = o + r * ((s * 5.38 - o.x) / r.x);
+        if (h.z > 1.0 || h.z < -12.0) return vec3(0.0);
+        return texture2D(uTex, vec2(0.5 + s * (0.3 - 0.6 * (1.0 - h.z) / 13.0), 0.5)).rgb * smoothstep(0.55, 0.15, abs(h.y - 2.2));
+      }
+      void main(){
+        vec3 v = normalize(vW - cameraPosition); float grain = n3(vec3(vW.xz * 2.3, 1.0)) * 0.6 + n3(vec3(vW.xz * 9.0, 4.0)) * 0.4;
+        vec3 col = vec3(0.0); float dither = h3(vec3(gl_FragCoord.xy, 3.0));
+        for (int i = 0; i < ${LITE ? 3 : 7}; i++){                                      // smear it up and down, and a touch sideways
+          float k = (float(i) + dither) / ${LITE ? '3.0' : '7.0'} - 0.5;
+          vec3 n = normalize(vec3((grain - 0.5) * 0.02 + k * 0.012, 1.0, k * 0.16)); vec3 r = reflect(v, n); if (r.y < 0.01) r.y = 0.01;
+          col += seen(vW, r, 0.22) + side(vW, r);
+        }
+        float F = 0.05 + 0.6 * pow(1.0 - clamp(-v.y, 0.0, 1.0), 2.6);
+        gl_FragColor = vec4(col / ${LITE ? '3.0' : '7.0'} * F * (0.45 + 0.75 * grain) * uGain, 1.0);
+      }` }));
+  m.rotation.x = -Math.PI / 2; m.position.set(0, 0.004, (z0 + z1) / 2); m.renderOrder = 1; scene.add(m);
+}
+// patterns in the heads (gobos): the beams split into turning shafts and throw a shape on the floor. 0 is an open beam.
+const gobo = { kind: { value: 0 }, spin: { value: 0 }, time: { value: 0 } };
+
 // a moving head: yoke and head on the truss, with a soft beam that fades along its length
 const beamMat = () => new THREE.ShaderMaterial({
-  uniforms: { color: { value: new THREE.Color(1, 1, 1) }, opacity: { value: 0 } },
-  vertexShader: 'varying float vy; varying vec3 vn; varying vec3 vv; void main(){ vy = uv.y; vn = normalize(normalMatrix * normal); vec4 mv = modelViewMatrix * vec4(position,1.0); vv = normalize(-mv.xyz); gl_Position = projectionMatrix * mv; }',
-  fragmentShader: 'uniform vec3 color; uniform float opacity; varying float vy; varying vec3 vn; varying vec3 vv; void main(){ float edge = pow(abs(dot(vn, vv)), 1.6); float along = pow(vy, 1.8); gl_FragColor = vec4(color * opacity * edge * along * 0.7, 1.0); }',
+  uniforms: { color: { value: new THREE.Color(1, 1, 1) }, opacity: { value: 0 }, uKind: gobo.kind, uSpin: gobo.spin, uTime: gobo.time },
+  vertexShader: 'varying vec2 vU; varying vec3 vn; varying vec3 vv; varying vec3 vW; void main(){ vU = uv; vn = normalize(normalMatrix * normal); vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz; vec4 mv = viewMatrix * w; vv = normalize(-mv.xyz); gl_Position = projectionMatrix * mv; }',
+  fragmentShader: `${NOISE_GLSL}
+    uniform vec3 color; uniform float opacity, uKind, uSpin, uTime; varying vec2 vU; varying vec3 vn, vv, vW;
+    void main(){
+      float edge = pow(abs(dot(vn, vv)), 1.6), along = pow(vU.y, 1.8);
+      float n = uKind < 0.5 ? 0.0 : uKind < 1.5 ? 5.0 : uKind < 2.5 ? 8.0 : 3.0;
+      float cut = n < 0.5 ? 1.0 : mix(1.0, 0.25 + 1.25 * smoothstep(-0.25, 0.55, cos(vU.x * 6.28318 * n + uSpin * n)), smoothstep(1.0, 0.8, vU.y));   // split into shafts, joined at the lens
+      float smoke = 0.55 + 0.9 * n3(vW * 1.5 + vec3(uTime * 0.12, -uTime * 0.2, uTime * 0.07));                                                         // drifting smoke in the light
+      vec3 c = mix(color, vec3(dot(color, vec3(0.34)) + 0.35), 0.75 * pow(vU.y, 14.0));                                                                 // white hot at the lens
+      gl_FragColor = vec4(c * opacity * edge * along * cut * smoke * 0.8, 1.0);
+    }`,
   transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
 });
 function movingHead(x, y, z) {
@@ -1135,7 +1223,8 @@ function movingHead(x, y, z) {
   return { body, beam };
 }
 
-function buildSplatVenue() {
+async function buildSplatVenue() {
+  const { SplatMesh, SplatEdit, SplatEditSdf, SplatEditSdfType, SplatEditRgbaBlendMode } = await import('@sparkjsdev/spark');   // only fetched if this venue is switched on
   const venue = new SplatMesh({ url: VENUE });
   venue.scale.setScalar(VENUE_SCALE); venue.position.set(...VENUE_OFFSET);
   const cut = new SplatEdit({ rgbaBlendMode: SplatEditRgbaBlendMode.MULTIPLY, softEdge: 0.01 });
@@ -1150,27 +1239,51 @@ function buildSplatVenue() {
   ledMat = new THREE.MeshBasicMaterial({ color: 0x2f8cff });
 }
 
+const edgeUni = { value: new THREE.Color(0, 0, 0) };   // the colour that catches the outline of everyone in the crowd
+function edgeLight(mat) {
+  mat.onBeforeCompile = (sh) => {
+    sh.uniforms.uEdge = edgeUni;
+    sh.fragmentShader = 'uniform vec3 uEdge;\n' + sh.fragmentShader.replace('#include <opaque_fragment>', `
+      { float e = pow(1.0 - clamp(abs(dot(normalize(normal), normalize(vViewPosition))), 0.0, 1.0), 2.6);
+        outgoingLight += uEdge * e * (0.12 + 0.88 * diffuseColor.rgb) * (0.65 + 0.35 * normal.y); }
+      #include <opaque_fragment>`);
+  };
+  mat.customProgramCacheKey = () => 'crowd-edge';
+}
+// soft shadows where people stand, so they sit on the floor instead of floating over it
+const shades = { mesh: null };
+function buildShades() {
+  const cv = document.createElement('canvas'); cv.width = cv.height = 64; const g = cv.getContext('2d'), gr = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  gr.addColorStop(0, 'rgba(0,0,0,0.85)'); gr.addColorStop(0.45, 'rgba(0,0,0,0.45)'); gr.addColorStop(1, 'rgba(0,0,0,0)'); g.fillStyle = gr; g.fillRect(0, 0, 64, 64);
+  const m = shades.mesh = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(cv), transparent: true, depthWrite: false, fog: false }), 60);
+  m.count = 0; m.frustumCulled = false; m.renderOrder = 2; scene.add(m);
+}
+const _sm = new THREE.Matrix4(), _sv = new THREE.Vector3();
+function updateShades() {
+  if (!shades.mesh) return;
+  let n = 0;
+  const put = (v, r, y) => { if (n < 60) { const k = r * (1 + Math.max(0, y) * 1.5); _sm.makeScale(k, 1, k).setPosition(v.x, 0.007, v.z); shades.mesh.setMatrixAt(n++, _sm); } };
+  for (const p of people) { const g = p.rig; if (!g || !g.hips) continue;
+    g.hips.getWorldPosition(_sv); put(_sv, 0.95, 0);
+    if (g.footL) { g.footL.getWorldPosition(_sv); put(_sv, 0.42, _sv.y - 0.1); g.footR.getWorldPosition(_sv); put(_sv, 0.42, _sv.y - 0.1); } }
+  shades.mesh.count = n; shades.mesh.instanceMatrix.needsUpdate = true;
+}
 const crowdRims = [];   // the two edge lights on the crowd
+let crowdFront = null;    // the light from the booth on the crowd's faces
 const crowdMats = [];   // every crowd material, so the light show can dim and tint the glow
 async function loadCrowd() {
   const loader = new GLTFLoader();
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const V = '?v=1', whos = [...new Set(FEATURED.map((f) => f.who))];
+  const V = '?v=6', whos = [...new Set(FEATURED.map((f) => f.who))];
   const small = (tex) => {   // phones get smaller pictures, to stay inside their memory
     const im = tex.image; if (!LITE_EARLY || !im || im.width <= 768) return tex;
     const c = document.createElement('canvas'); c.width = c.height = 768; c.getContext('2d').drawImage(im, 0, 0, 768, 768);
     const t = new THREE.CanvasTexture(c); t.flipY = false; t.colorSpace = THREE.SRGBColorSpace; tex.dispose(); if (im.close) im.close(); return t;
   };
   const okay = (p) => p.catch((e) => { console.warn('crowd', e); return null; });   // one missing person must not empty the club
-  const [moves, bodies, outfits] = await Promise.all([
-    loader.loadAsync('models/crowd/crowd_moves.glb' + V),
-    Promise.all(whos.map((w) => okay(loader.loadAsync(`models/crowd/p_${w}.glb${V}`)))),
-    Promise.all(FEATURED.map((f) => (f.outfit ? okay(new THREE.TextureLoader().loadAsync(`models/crowd/p_${f.who}_${f.outfit}.webp${V}`)) : null))),
-  ]);
-  for (const t of outfits) if (t) { t.flipY = false; t.colorSpace = THREE.SRGBColorSpace; }
-  const looks = outfits.map((t) => t && small(t));
-  bodies.forEach((g) => {
-    if (!g) return;
+  const moves = await loader.loadAsync('models/crowd/crowd_moves.glb' + V);
+  const fetchBody = async (w) => {
+    const g = await loader.loadAsync(`models/crowd/p_${w}.glb${V}`);
     let own = null; g.scene.traverse((o) => { if (o.isMesh) { own ||= small(o.material.map); o.material.map = own; } });
     g.scene.traverse((o) => { if (o.userData.leg) g.size = o.userData; });
     // everyone shares the same moves; only the travel of the hips is fitted to each person's legs, so feet stay on the floor
@@ -1180,20 +1293,23 @@ async function loadCrowd() {
       for (let k = 0; k < n.values.length; k += 3) { n.values[k] *= leg; n.values[k + 1] = n.values[k + 1] * leg + ankle; n.values[k + 2] *= leg; }
       return n;
     })));
-  });
-  const stars = FEATURED.map((f) => bodies[whos.indexOf(f.who)]);
-  SPOTS.forEach(([x, z], i) => {
-    const fi = FEATURED.findIndex((f, k) => f.spot === i && stars[k]);
-    const star = fi >= 0 ? FEATURED[fi] : null;
-    if (!star) return; // only the scanned, rigged people; the old blocky dancers are retired
-    const src = stars[fi];
+    return g;
+  };
+  const bodies = Object.fromEntries(whos.map((w) => [w, okay(fetchBody(w))]));
+  const at = (i) => people.find((q) => q.spot === i);
+  // people walk in one by one as they arrive, so nobody waits for the slowest download
+  await Promise.all(FEATURED.map(async (star) => {
+    const [src, look] = await Promise.all([bodies[star.who], star.outfit
+      ? okay(new THREE.TextureLoader().loadAsync(`models/crowd/p_${star.who}_${star.outfit}.webp${V}`).then((t) => { t.flipY = false; t.colorSpace = THREE.SRGBColorSpace; return small(t); })) : null]);
+    if (!src) return;
+    const i = star.spot, [x, z] = SPOTS[i];
     const anims = src.animations;
     const root = SkeletonUtils.clone(src.scene);
     const px = x + rnd(-0.16, 0.16), pz = z + rnd(-0.16, 0.16);                                   // not on exact marks
     root.position.set(px, 0, pz);
     const face = Math.atan2(-px, -pz) + rnd(-0.7, 0.7);   // mostly towards the booth, but people turn a little to their friends and the room
     root.rotation.y = face;
-    root.scale.setScalar(star ? star.scale : rnd(0.96, 1.04));
+    root.scale.setScalar(star.scale);
     const fadeMaterials = [];
     root.traverse((o) => {
       if (!o.isMesh) return;
@@ -1201,9 +1317,9 @@ async function loadCrowd() {
       const vary = (material) => {
         const mat = material.clone();
         if (!reducedMotion) { mat.transparent = true; mat.opacity = 0; fadeMaterials.push(mat); }
-        const look = looks[fi] || mat.map;
+        const pic = look || mat.map;
         // the picture is the base colour, so the club's lights fall on it; a little of it glows so people are never lost in the dark (the rig dims and tints that, see updateCrowdLight)
-        mat.map = look; mat.emissiveMap = look; mat.emissive.set(0xffffff); mat.emissiveIntensity = 0.3; crowdMats.push(mat);
+        mat.map = pic; mat.emissiveMap = pic; mat.emissive.set(0xffffff); mat.emissiveIntensity = 0.3; mat.roughness = 0.68; edgeLight(mat); crowdMats.push(mat);
         return mat;
       };
       o.material = Array.isArray(o.material) ? o.material.map(vary) : vary(o.material);
@@ -1235,10 +1351,11 @@ async function loadCrowd() {
     addProps(p);
     if (star.robot && p.head) { scene.updateMatrixWorld(true); p.robot = buildRobotHead(p.head, p); p.dances = p.dances.filter((d) => d !== 'dance3' || true); }
     p.spot = i;
+    // get the graphics card ready first, so nobody's arrival makes the picture stutter
+    try { if (renderer.compileAsync) await renderer.compileAsync(root, camera, scene); } catch (_) {}
     people.push(p);
-  });
-  const at = (i) => people.find((q) => q.spot === i);
-  FRIENDS.forEach((g) => g.forEach((i) => { const p = at(i); if (p) p.friends = g.map(at).filter((q) => q && q !== p); }));
+    FRIENDS.forEach((g) => g.forEach((k) => { const q = at(k); if (q) q.friends = g.map(at).filter((o) => o && o !== q); }));
+  }));
 }
 
 // ------------------------------------------------------------------ the robot's head
@@ -1409,13 +1526,19 @@ function updateRobot(p, t, pulse) {
 }
 
 // a phone in the right hand (screen glowing) and a cup in the left, shown only while they're being used
+// someone filming the DJ: the phone sits in the raised hand, its back to the booth and the picture facing them
+function holdPhone(p) {
+  const ph = p.props.phone; if (!ph) return;
+  ph.visible = !!p.raise && p.raise.kind === 'phone' && p.up > 0.55; if (!ph.visible) return;
+  (p.raise.side > 0 ? p.rig.midL : p.rig.midR).getWorldPosition(ph.position); ph.position.y += 0.035;
+  ph.lookAt(DJ_HEAD);
+}
 function addProps(p) {
-  if (p.hand && p.actions.phone_film) {
+  if (p.hand) {
     const phone = new THREE.Group();
     phone.add(new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.15, 0.009), new THREE.MeshStandardMaterial({ color: 0x111114, roughness: 0.3, metalness: 0.6 })));
-    const scr = new THREE.Mesh(new THREE.PlaneGeometry(0.066, 0.138), new THREE.MeshBasicMaterial({ color: 0xbfe6ff })); scr.position.z = -0.0051; scr.rotation.y = Math.PI; phone.add(scr);
-    phone.scale.setScalar(1 / p.root.scale.x); phone.position.set(0, 0.09, -0.02); phone.visible = false;
-    p.hand.add(phone); p.props.phone = phone;
+    const scr = new THREE.Mesh(new THREE.PlaneGeometry(0.066, 0.138), new THREE.MeshBasicMaterial({ map: screen.rt ? screen.rt.texture : null, color: 0xdfeeff })); scr.position.z = -0.0051; scr.rotation.y = Math.PI; phone.add(scr);
+    phone.visible = false; scene.add(phone); p.props.phone = phone;
   }
   if (p.handL && p.actions.drink) {
     const cup = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.032, 0.12, 16), new THREE.MeshStandardMaterial({ color: 0xd8e4ef, roughness: 0.15, transparent: true, opacity: 0.55 }));
@@ -1617,18 +1740,18 @@ function pickLook(beat, drop) {
   if (freshDrop) {
     look.drop = brain.lastDrop;
     if (light.style !== 'chill') {
-      const looks = ['fan', 'cross', 'ripple', 'sweep'];
+      const looks = ['fan', 'cross', 'ripple', 'split', 'circle', 'sweep'];
       look.name = looks[(++look.dropIndex) % looks.length];
       return;
     }
   }
   const hot = brain.hype > 62, r = Math.random();
   // chill: no chases or flashing pairs, just slow sweeps, fans and downlights that glow
-  if (light.style === 'chill' || (brain.playing && brain.lowSince > 9)) { look.name = ['sweep', 'sweep', 'fan', 'down'][Math.floor(r * 4)]; return; }
-  if (light.style === 'rave') { look.name = drop ? 'sweep' : ['chase', 'pingpong', 'pairs', 'chase', 'sweep'][Math.floor(r * 5)]; return; }
+  if (light.style === 'chill' || (brain.playing && brain.lowSince > 9)) { look.name = ['sweep', 'circle', 'fan', 'wave'][Math.floor(r * 4)]; return; }
+  if (light.style === 'rave') { look.name = drop ? 'sweep' : ['chase', 'pingpong', 'pairs', 'split', 'sweep', 'cross'][Math.floor(r * 6)]; return; }
   look.name = drop ? (r < 0.6 ? 'sweep' : 'fan')
-    : hot ? ['sweep', 'sweep', 'fan', 'pairs', 'chase', 'pingpong'][Math.floor(r * 6)]
-    : ['down', 'chase', 'pingpong', 'pairs', 'sweep'][Math.floor(r * 5)];
+    : hot ? ['sweep', 'circle', 'fan', 'pairs', 'chase', 'wave', 'split', 'cross'][Math.floor(r * 8)]
+    : ['down', 'wave', 'pingpong', 'pairs', 'sweep', 'circle'][Math.floor(r * 6)];
 }
 function lights(t, dt) {
   const c = cc(); const M = c && (c.decks.find((d) => d.master && d.playing) || c.decks.find((d) => d.playing));
@@ -1725,6 +1848,9 @@ function lights(t, dt) {
       case 'fan': P = (col - 1.5) * 0.32 * (1 - 0.7 * buildAmt) + (chill ? Math.sin(beat * Math.PI / 16 + col) * 0.12 : 0); T = 0.38 - 0.3 * buildAmt; lvl = chill ? base : 0.25 + 0.5 * pulse + 0.5 * buildAmt; break;          // still fan out over the crowd
       case 'cross': P = mirror * (0.28 + 0.32 * Math.sin(beat * Math.PI / 8)); T = 0.25 + 0.18 * Math.cos(beat * Math.PI / 8 + row); lvl = 0.35 + 0.38 * pulse; break;
       case 'ripple': P = (col - 1.5) * 0.2; T = 0.2 + 0.3 * Math.sin(beat * Math.PI / 4 - col * 0.65 + row); lvl = 0.18 + 0.62 * Math.pow(0.5 + 0.5 * Math.sin(beat * Math.PI / 2 - col * 0.8 + row), 2); break;
+      case 'circle': P = 0.55 * Math.cos(beat * Math.PI / 8 * (chill ? 0.5 : 1) + i * 0.785); T = 0.32 + 0.3 * Math.sin(beat * Math.PI / 8 * (chill ? 0.5 : 1) + i * 0.785); lvl = chill ? base : 0.34 + 0.34 * pulse; break;   // every head draws a circle, one after the other
+      case 'wave': P = (col - 1.5) * 0.12; T = 0.24 + 0.42 * Math.sin(beat * Math.PI / 8 - col * 0.55 - row * 1.1); lvl = chill ? base : 0.3 + 0.4 * pulse; break;            // a wave rolling over the crowd
+      case 'split': { const o = 0.5 + 0.5 * Math.sin(beat * Math.PI / 8); P = (col < 2 ? -1 : 1) * (0.1 + 0.62 * o) * (col % 3 ? 0.5 : 1); T = 0.16 + 0.24 * (1 - o); lvl = 0.34 + 0.4 * pulse; break; }   // the rig opens and closes like a gate
       default:                                                                                 // sweeping
         P = mirror * Math.sin(beat * Math.PI / 4 * speed + i * 0.8) * 0.7;
         T = 0.3 + Math.cos(beat * Math.PI / 8 * speed + i * 0.6) * 0.35;
@@ -1743,6 +1869,9 @@ function lights(t, dt) {
     u.lens.material.color.copy(b.material.color).multiplyScalar(0.4 + b.material.opacity);
     u.ring.material.color.copy(b.material.color).multiplyScalar(0.25 + 1.2 * b.material.opacity);
   });
+  // the slow, open looks carry a pattern some of the time; chases and flashes stay clean
+  gobo.kind.value = ['sweep', 'fan', 'circle', 'wave', 'split', 'down'].includes(look.name) && buildAmt < 0.15 ? Math.floor(beat / 16) % 4 : 0;
+  gobo.spin.value = beat * Math.PI / 16; gobo.time.value = t;
   washes.forEach((l, i) => {
     l.target.position.x = Math.sin(beat * Math.PI / 4 * speed + i * 2) * 1.6;
     if (dark) { l.intensity = 0; return; }
@@ -1766,9 +1895,12 @@ function lights(t, dt) {
   updateLasers(t, beat, dark || calm < 0.2 || sc.laser < 0.05);
   updateCo2(dt, t);
   // the crowd takes the show: its own glow is low (so the beams and washes do the lighting), tints towards the rig's colour, and drops away in a blackout
-  { const glow = (dark || preDrop) ? 0.04 : (0.2 + 0.2 * energy + 0.08 * pulse) * Math.min(1.3, bright) * (chill ? 0.9 : 1);
+  { const glow = (dark || preDrop) ? 0.04 : (0.05 + 0.08 * energy + 0.04 * pulse) * Math.min(1.3, bright) * (chill ? 0.9 : 1);
     for (const m of crowdMats) { m.emissiveIntensity += (glow - m.emissiveIntensity) * Math.min(1, dt * 8); m.emissive.setRGB(1, 1, 1).lerp(_col.setHex(colours[step % colours.length]), 0.25); }
-    crowdRims.forEach((l, i) => { l.intensity += (((dark || preDrop) ? 0 : (1.1 + 1.3 * energy + 0.5 * pulse) * Math.min(1.3, bright)) - l.intensity) * Math.min(1, dt * 8); l.color.setRGB(1, 1, 1).lerp(_col.setHex(colours[(step + i) % colours.length]), 0.55); }); }
+    edgeUni.value.setRGB(1, 1, 1).lerp(_col.setHex(colours[(step + 1) % colours.length]), 0.7).multiplyScalar((dark || preDrop) ? 0 : (0.28 + 0.42 * energy + 0.22 * pulse + (strobe ? 0.8 : 0)) * Math.min(1.3, bright));
+    if (crowdFront) crowdFront.intensity = (dark || preDrop) ? 0.08 : 0.34 + (strobe ? 1.2 : 0) + (dropHit ? 0.8 : 0);
+    if (shine.uni && screen.white) { shine.uni.uWhite.value.copy(screen.white.emissive).multiplyScalar(screen.white.emissiveIntensity); shine.uni.uBlue.value.copy(screen.blue.emissive).multiplyScalar(screen.blue.emissiveIntensity); shine.uni.uGain.value = preDrop ? 0 : 1; }
+    crowdRims.forEach((l, i) => { l.intensity += (((dark || preDrop) ? 0 : (0.42 + 0.6 * energy + 0.35 * pulse) * Math.min(1.3, bright)) - l.intensity) * Math.min(1, dt * 8); l.color.setRGB(1, 1, 1).lerp(_col.setHex(colours[(step + i) % colours.length]), 0.75); }); }
 }
 
 // CO2 goes off on most drops, but only once a song: a deck's track is the song; with no deck (a stream, a mix) it is once every few minutes
@@ -1905,7 +2037,7 @@ const NOISE_GLSL = `
 // room and adding the light of every shaft that passes nearby. Viewed from any angle it reads as one volume.
 const atmos = { group: null, slices: [], uni: null, pools: [], spots: [], dots: null, dotPos: null, dotCol: null, dotN: 0 };
 function buildHaze() {
-  const n = LITE ? 9 : 22;
+  const n = LITE ? 8 : 15;
   const uni = atmos.uni = {
     uTime: { value: 0 }, uTint: { value: new THREE.Color(0, 0, 0) }, uN: { value: 0 },
     uO: { value: Array.from({ length: MAX_SHAFTS }, () => new THREE.Vector3()) },
@@ -1925,7 +2057,7 @@ function buildHaze() {
       float dens = hazeAt(vW, uTime);
       vec3 col = uTint;
       for (int i = 0; i < M; i++){
-        if (i >= uN) break;
+        if (i >= uN) break; if (uC[i].r + uC[i].g + uC[i].b < 0.002) continue;
         vec3 rp = vW - uO[i]; float t = dot(rp, uD[i]);
         if (t <= 0.0 || t >= uR[i].z) continue;
         float r = uR[i].x + uR[i].y * t, rad = length(rp - uD[i] * t);
@@ -1962,9 +2094,14 @@ function syncHaze() {
 
 // pools of light where the beams meet the floor: an ellipse stretched by how low the beam is raking
 const poolMat = () => new THREE.ShaderMaterial({
-  uniforms: { color: { value: new THREE.Color(0, 0, 0) } },
+  uniforms: { color: { value: new THREE.Color(0, 0, 0) }, uKind: gobo.kind, uSpin: gobo.spin },
   vertexShader: 'varying vec2 vU; void main(){ vU = uv - 0.5; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
-  fragmentShader: 'uniform vec3 color; varying vec2 vU; void main(){ float r = length(vU) * 2.0; float a = pow(max(0.0, 1.0 - r), 1.8); gl_FragColor = vec4(color * a, 1.0); }',
+  fragmentShader: `uniform vec3 color; uniform float uKind, uSpin; varying vec2 vU; void main(){
+    float r = length(vU) * 2.0, a = pow(max(0.0, 1.0 - r), 1.8), th = atan(vU.y, vU.x) + uSpin, k = 1.0;
+    if (uKind > 2.5) k = smoothstep(0.1, 0.5, 0.5 + 0.5 * cos(th * 3.0 + r * 5.0));                                          // a swirl
+    else if (uKind > 1.5) { vec2 q = mat2(cos(uSpin), -sin(uSpin), sin(uSpin), cos(uSpin)) * vU * 7.0; k = smoothstep(0.42, 0.25, length(fract(q) - 0.5)) * 1.5; }   // dots
+    else if (uKind > 0.5) k = smoothstep(0.0, 0.45, cos(th * 5.0) * 0.5 + 0.62 - r * 0.7) * 1.2;                              // a star
+    gl_FragColor = vec4(color * mix(a, pow(max(0.0, 1.0 - r), 0.9) * k, uKind < 0.5 ? 0.0 : 0.85), 1.0); }`,
   transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, fog: false,
 });
 function buildPools() {
@@ -2020,7 +2157,7 @@ function updateAtmos(t, colours, step, energy, strobe, dark, F) {
   if (!atmos.uni) return;
   const u = atmos.uni; u.uTime.value = t;
   // a faint glow of the rig's colour through the whole room, brighter on the drops
-  const amb = dark ? 0 : (0.018 + 0.03 * energy + (strobe ? 0.035 : 0)) * F;
+  const amb = dark ? 0 : (0.026 + 0.03 * energy + (strobe ? 0.035 : 0)) * F;
   u.uTint.value.setHex(colours[step % colours.length]).lerp(_col.setRGB(0.6, 0.62, 0.7), 0.45).multiplyScalar(amb);
   let n = 0;
   beams.forEach((b, i) => {
@@ -2049,7 +2186,7 @@ function updateAtmos(t, colours, step, energy, strobe, dark, F) {
     const sp = atmos.spots[i];
     if (sp) {
       sp.position.copy(_o); sp.target.position.copy(_o).addScaledVector(_dir, 6);
-      sp.color.copy(b.material.color); sp.intensity = lvl * 60;
+      sp.color.copy(b.material.color); sp.intensity = lvl * 28;
     }
   });
   // the washes are wide soft cones from the truss: they light the haze too
@@ -2478,7 +2615,7 @@ function frameBody(dt, t) {
   think(dt, t);
   applyRemote(t);
   pushRoomState(t);
-  updatePeople(dt);
+  updatePeople(dt); updateShades();
   updateFlying(dt);
   updateTexts(dt);
   updateConfetti(dt, t);
@@ -2500,7 +2637,7 @@ function frameBody(dt, t) {
 }
 
 async function loadDj() {
-  const src = await new GLTFLoader().loadAsync('models/robot.glb?v=3');
+  const src = await new GLTFLoader().loadAsync('models/robot.glb?v=4');
   const root = src.scene;
   root.rotation.y = Math.PI; // facing the crowd, back to the camera
   root.scale.setScalar(0.9); // about 1.7 m
@@ -2662,13 +2799,13 @@ async function startClub() {
     try { if (renderer.compileAsync) await renderer.compileAsync(scene, camera); } catch (_) {}
     status('GETTING THE CROWD READY', 'crowd');
     // A slow crowd must never hold the room or its audio indefinitely.
-    const crowdStatus = await Promise.race([crowdLoad, new Promise((resolve) => setTimeout(() => resolve('pending'), 1800))]);
+    const crowdStatus = await Promise.race([crowdLoad, new Promise((resolve) => setTimeout(() => resolve('pending'), 700))]);
     status(crowdStatus === 'ready' ? 'THE CLUB IS READY' : crowdStatus === 'pending' ? 'THE CROWD IS JOINING' : 'CROWD UNAVAILABLE', 'ready');
-    await new Promise((resolve) => setTimeout(resolve, 450));
+    await new Promise((resolve) => setTimeout(resolve, 80));
     resize();
     if (mode !== 'off' && !running) { running = true; clock.getDelta(); frame(); }
     loadMsg.classList.add('is-leaving');
-    await new Promise((resolve) => setTimeout(resolve, 550));
+    await new Promise((resolve) => setTimeout(resolve, 350));
     loadMsg.hidden = true; placeDecks();
     return true;
   }

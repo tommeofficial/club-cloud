@@ -4,3 +4,11 @@ supabase
 .DS_Store
 .gitignore
 dev-live.html
+
+# old crowd models the club no longer loads (kept in git)
+models/crowd_*.glb
+models/new_crowd_*.glb
+models/dj.glb
+models/club.spz
+models/female_look_*.jpg
+models/male_look_*.jpg
