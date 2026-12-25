@@ -9,9 +9,11 @@ import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { screenMaterial, ledCopyMaterial } from './screen.js?v=10';
-import { createBeatTracker } from './beattrack.js?v=4';
+import { createBeatTracker } from './beattrack.js?v=5';
+import { createEars } from './ears.js?v=1';
 
 const el = document.getElementById('club');
 const canvas = document.getElementById('clubcv');
@@ -133,6 +135,13 @@ function keyOk(a, b) {
 // connected to real decks). Only loudness, dead air and clipping are measured here.
 // Beat sync and mix quality need the app's own decks, so the crowd doesn't judge those.
 let inputMode = false;
+// the ears: one pair on the app's own mix, one on the mic or stream. `hear` is whichever carries the music right now.
+const deckEars = createEars(), extEars = createEars(); let hear = deckEars, deckTap = null;
+const earTap = (ctx, node) => { const an = ctx.createAnalyser(); an.fftSize = 1024; an.smoothingTimeConstant = 0; node.connect(an); return { an, spec: new Float32Array(an.frequencyBinCount), buf: new Float32Array(an.fftSize), hz: ctx.sampleRate / 1024 }; };
+function useEars(E, tap, dt) { tap.an.getFloatFrequencyData(tap.spec); tap.an.getFloatTimeDomainData(tap.buf); let pk = 0; for (const v of tap.buf) { const a = Math.abs(v); if (a > pk) pk = a; } return E.update(tap.spec, tap.hz, dt, pk); }
+// with a mic open and the app's decks playing, the decks are the music and the mic is the DJ's voice
+const micOnly = () => inputMode && !(ext.mic && cc() && cc().decks.some((d, i) => d.loaded && d.playing && cc().chanGain(i) > 0.05));
+const isLull = () => brain.playing && brain.lowSince > 9 && !brain.rising;   // a long quiet stretch, unless a riser is climbing through it
 const ext = { ctx: null, analyser: null, stream: null, bufT: null, specBuf: null };
 // A listener of a live broadcast follows the DJ's own club: the DJ sends the beat clock and the light and effect state, so the lights, camera cuts,
 // crowd and screen agree with the DJ's exactly. The listener's own beat tracker only measures the small network delay (when the kicks that arrive
@@ -174,11 +183,12 @@ async function useStream(stream, owned = false) {
   const src = ctx.createMediaStreamSource(stream); src.connect(analyser);
   let node = null; // kicks are found on the audio thread, where no sample can be skipped
   try {
-    await ctx.audioWorklet.addModule('onset-worklet.js?v=3');
+    await ctx.audioWorklet.addModule('onset-worklet.js?v=4');
     node = new AudioWorkletNode(ctx, 'onset');
     node.port.onmessage = (e) => live.kickAt(ctx.currentTime, e.data.at);
     const mute = ctx.createGain(); mute.gain.value = 0; src.connect(node); node.connect(mute).connect(ctx.destination);
   } catch (e) { console.warn('worklet unavailable, timing kicks per frame', e); }
+  extEars.reset(); ext.tap = earTap(ctx, src);
   Object.assign(ext, { owned, node, ctx, analyser, stream, bufT: new Float32Array(analyser.fftSize), specBuf: new Float32Array(analyser.frequencyBinCount) });
   live.reset();
   inputMode = true;
@@ -188,7 +198,7 @@ function stopInput() {
   if (ext.stream && ext.owned) ext.stream.getTracks().forEach((t) => t.stop());
   if (ext.ctx) ext.ctx.close();
   Object.assign(ext, { node: null, ctx: null, analyser: null, stream: null });
-  live.reset();
+  live.reset(); extEars.reset();
   inputMode = false;
 }
 
@@ -223,7 +233,7 @@ if (inputSel) {
 }
 
 function listen() {
-  if (inputMode) return listenInput();
+  if (micOnly()) return listenInput();
   const m = cc().master;
   if (!m || !m.spec) return { bass: 0, peak: 0 };
   if (!brain.specBuf) { brain.specBuf = new Float32Array(m.spec.frequencyBinCount); brain.timeBuf = new Float32Array(m.spec.fftSize); }
@@ -237,22 +247,43 @@ function listen() {
   return { bass: THREE.MathUtils.clamp((db + 62) / 42, 0, 1), peak: pk };
 }
 
+// the DJ has said something on the mic and stopped: hands go up and a few people shout back (no sound effect, or the mic would hear its own crowd)
+function answer(secs) {
+  const n = Math.min(people.length, Math.round(4 + secs * 2));
+  [...people].sort(() => Math.random() - 0.5).slice(0, n).forEach((p, i) => setTimeout(() => { raise(p, Math.random() < 0.5 ? 'both' : 'one', rnd(1.6, 3.2)); if (i < 3) say(p, pick(['YEAHHH!', 'WOOO!', 'YES DJ!', 'LET\'S GO!'])); }, rnd(0, 700)));
+}
+
 function think(dt, t) {
   const c = cc() || { decks: [], chanGain: () => 0 };
   if (!cc() && !inputMode) return;
   const [a, b] = c.decks;
-  const aud = inputMode ? [0, 0] : c.decks.map((d, i) => (d.loaded && d.playing ? c.chanGain(i) : 0));
-  const { bass, peak } = listen();
+  const solo = micOnly();
+  const aud = solo ? [0, 0] : c.decks.map((d, i) => (d.loaded && d.playing ? c.chanGain(i) : 0));
+  let { bass, peak } = listen();
+  if (ext.tap && inputMode) useEars(extEars, ext.tap, dt);
+  if (!solo && cc()?.master?.lim) { if (!deckTap) deckTap = earTap(cc().ctx, cc().master.lim); useEars(deckEars, deckTap, dt); }
+  hear = solo ? extEars : deckEars;
+  // One mic carrying a whole set can't tell a sung breakdown from a DJ talking, so for 40 seconds after a beat it is taken as music, unless the sound stops for a moment first.
+  if (hear.groove > 0.6) brain.setT = t;
+  brain.hush = hear.heard ? 0 : (brain.hush || 0) + dt; if (brain.hush > 2) brain.setT = -99;
+  const micTalk = ext.mic && inputMode && !(solo && t - (brain.setT ?? -99) < 40) ? extEars.talk : 0, talking = micTalk > 0.4;
+  if (solo && ext.mic) bass = Math.min(1, hear.bass * 1.4);          // a mic is judged against itself, not against a fixed volume
+  const quiet = solo && ext.mic ? !(hear.heard && peak > 0.004) : peak < 0.015;
+  if (!remote.on) {
+    brain.talk = micTalk; brain.rise = hear.rise;
+    if (brain.rise > 0.45) brain.rising = true; else if (brain.rise < 0.2) brain.rising = false;
+    if (extEars.talkEnd && micTalk > 0.2 && t - (brain.lastShout ?? -99) > 12) { brain.lastShout = t; answer(extEars.talkEnd); }
+  }
   brain.level = Math.max(peak, (brain.level || 0) * 0.88);   // for the mic meter
   if (inputMode) { if (ext.node) live.advance(ext.ctx.currentTime); else live.updateWave(dt, t, ext.bufT, ext.ctx.sampleRate); } // kicks are timed from the raw samples
   brain.bassFast += (bass - brain.bassFast) * Math.min(1, dt * 12);
   brain.bassSlow += (bass - brain.bassSlow) * Math.min(1, dt * 0.35);
   // dead air
   // silence only counts as dead air once a set has started
-  if (peak < 0.015 && t - brain.lastHeard < 60) brain.dead += dt; else brain.dead = Math.max(0, brain.dead - dt * 3);
-  if (peak >= 0.015) brain.lastHeard = t;
+  if (quiet && !talking && t - brain.lastHeard < 60) brain.dead += dt; else brain.dead = Math.max(0, brain.dead - dt * 3);
+  if (!quiet) brain.lastHeard = t;
   // the mix: both decks audible at once
-  const both = !inputMode && aud[0] > 0.2 && aud[1] > 0.2;
+  const both = !solo && aud[0] > 0.2 && aud[1] > 0.2;
   let wreck = false, inSync = false;
   if (both) {
     let r = a.effBpm / b.effBpm; while (r > 1.42) r /= 2; while (r < 0.7) r *= 2;
@@ -265,8 +296,8 @@ function think(dt, t) {
   } else { brain.clash = Math.max(0, brain.clash - dt * 2); brain.blend = Math.max(0, brain.blend - dt * 1.5); brain.keyBad = Math.max(0, brain.keyBad - dt); }
   if (peak > 0.97) brain.clip += dt; else brain.clip = Math.max(0, brain.clip - dt * 2);
   // external input counts as playing when it is loud enough to hear over the room
-  if (peak > 0.02) brain.lastLoud = t;
-  const playing = inputMode ? t - (brain.lastLoud ?? -9) < 0.6 : aud[0] > 0.05 || aud[1] > 0.05; // a mic is playing while it was loud a moment ago
+  if (solo && ext.mic ? !quiet && !talking : peak > 0.02) brain.lastLoud = t;   // someone talking is not music
+  const playing = solo ? t - (brain.lastLoud ?? -9) < 0.6 : aud[0] > 0.05 || aud[1] > 0.05; // a mic is playing while it was loud a moment ago
   brain.playing = playing && brain.dead < 0.25;
   if (brain.playing) auto.lastPlay = t;
   // hype drifts toward the energy of the music, pushed by good blends and dragged by mistakes
@@ -280,7 +311,7 @@ function think(dt, t) {
   brain.hype = THREE.MathUtils.clamp(brain.hype + d * dt, 0, 100);
 
   // big drop: bass slams back after a quiet stretch
-  if (remote.on) { /* the DJ's club says when builds and drops happen */ } else if (!playing) brain.lowSince = 0; else if (brain.bassFast < 0.28) brain.lowSince += dt; else if (brain.bassFast > 0.55) {
+  if (remote.on) { /* the DJ's club says when builds and drops happen */ } else if (!playing) brain.lowSince = 0; else if (brain.bassFast < 0.28) brain.lowSince += dt; else if ((brain.bassFast > 0.55 && (!hear.heard || hear.kick > 0.05)) || (hear.kickNow && bass > 0.6)) {   // it takes a real kick: a roaring riser fills the low end too   // the drop is called on its first kick, not once the average has caught up
     if (brain.lowSince > 3.5 && t - brain.lastDrop > 8) { brain.lastDrop = t; brain.hype = Math.min(100, brain.hype + (light.style === 'chill' ? 10 : 22)); }
     brain.lowSince = 0;
   }
@@ -534,6 +565,7 @@ function applyRemote(t) {
   if (!remote.on) return;
   const p = remote.p, el = (performance.now() - remote.rx) / 1000, beat = remoteBeat(), perBeat = p.bpm / 60;
   brain.playing = p.playing; brain.hype = p.hype; brain.bassFast = p.bf; brain.bassSlow = p.bs; brain.lowSince = p.low + el;
+  brain.talk = Number.isFinite(p.talk) ? p.talk : 0; brain.rise = Number.isFinite(p.rise) ? p.rise : 0; brain.rising = brain.rise > 0.35;
   const dropAge = p.drop + el;
   if (brain.playing) auto.lastPlay = t;
   light.style = p.style; light.intensity = p.k; light.on = p.on; Object.assign(light.fx, p.fx);
@@ -552,7 +584,7 @@ function syncPacket() {
   return { beat: curBeat, bpm: curBpm, playing: brain.playing, hype: brain.hype, bf: brain.bassFast, bs: brain.bassSlow, low: brain.lowSince, drop: t - brain.lastDrop,
     style: light.style, k: light.intensity, col: light.colours.map(Boolean), on: light.on, fx: { ...light.fx }, look: look.name,
     laser: auto.laser || null, laserLeft: auto.laser ? Math.max(0, auto.laserEnd - curBeat) : 0, blindLeft: Math.max(0, auto.blindUntil - curBeat), co2: Math.max(0, (light.sfx.co2 || 0) - t),
-    scene: scn.name, sceneStart: scn.start, sceneUntil: scn.until, preDrop: !!light.preDrop };
+    talk: +(brain.talk || 0).toFixed(2), rise: +(brain.rise || 0).toFixed(2), scene: scn.name, sceneStart: scn.start, sceneUntil: scn.until, preDrop: !!light.preDrop };
 }
 // In the standing poses (idle, look around, talk) the scanned bodies let their hands drift in and overlap in front of the
 // body, which reads as crossed arms. Swing both upper arms a little out from the sides, eased in and out so nothing pops.
@@ -873,7 +905,7 @@ function buildSideTower(side) {
 }
 const _fr = (v) => ((v % 1) + 1) % 1;
 // called every frame from the light show: brightness per segment follows the music
-function updateSideBars(beat, chill, strobe, dark, hit, drop, pulse, F) {
+function updateSideBars(beat, chill, strobe, dark, hit, drop, pulse, F, hat = 0) {
   const N = sideBars.N, playing = brain.playing;
   for (const sg of sideBars.segs) {
     const off = sg.side > 0 ? 0 : 0.5;                                        // white and cyan answer each other, half a beat apart
@@ -883,6 +915,7 @@ function updateSideBars(beat, chill, strobe, dark, hit, drop, pulse, F) {
     else if (chill) lvl = 0.3 + 0.3 * (0.5 + 0.5 * Math.sin(beat * Math.PI / 4 - sg.i * 0.4)); // chill: a slow wave travelling down
     else lvl = 0.12 + 0.88 * Math.pow(1 - _fr(beat + off - sg.i * 0.07), 3);                   // a flash on each beat that runs down the bar
     if (!dark && playing) { if (strobe) lvl = _fr(beat * 4 + (sg.side > 0 ? 0 : 0.5)) < 0.5 ? 1 : 0.1; else if (drop) lvl = Math.max(lvl, 0.8); }
+    if (hat > 0.05 && !dark && (sg.i + Math.floor(beat * 4)) % 3 === 0) lvl = Math.max(lvl, 0.8 * hat);   // hi-hats sparkle along the bars
     if (hit) lvl = 1;
     sg.mat.color.copy(sg.base).multiplyScalar(Math.min(1.4, lvl * (F ?? 1)));
   }
@@ -1179,11 +1212,11 @@ const beamMat = () => new THREE.ShaderMaterial({
   fragmentShader: `${NOISE_GLSL}
     uniform vec3 color; uniform float opacity, uKind, uSpin, uTime; varying vec2 vU; varying vec3 vn, vv, vW;
     void main(){
-      float edge = pow(abs(dot(vn, vv)), 1.6), along = pow(vU.y, 1.8);
+      float edge = pow(abs(dot(vn, vv)), 1.6), along = pow(max(vU.y, 0.0), 1.8);
       float n = uKind < 0.5 ? 0.0 : uKind < 1.5 ? 5.0 : uKind < 2.5 ? 8.0 : 3.0;
       float cut = n < 0.5 ? 1.0 : mix(1.0, 0.25 + 1.25 * smoothstep(-0.25, 0.55, cos(vU.x * 6.28318 * n + uSpin * n)), smoothstep(1.0, 0.8, vU.y));   // split into shafts, joined at the lens
       float smoke = 0.55 + 0.9 * n3(vW * 1.5 + vec3(uTime * 0.12, -uTime * 0.2, uTime * 0.07));                                                         // drifting smoke in the light
-      vec3 c = mix(color, vec3(dot(color, vec3(0.34)) + 0.35), 0.75 * pow(vU.y, 14.0));                                                                 // white hot at the lens
+      vec3 c = mix(color, vec3(dot(color, vec3(0.34)) + 0.35), 0.75 * pow(max(vU.y, 0.0), 14.0));                                                                 // white hot at the lens
       gl_FragColor = vec4(c * opacity * edge * along * cut * smoke * 0.8, 1.0);
     }`,
   transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
@@ -1730,6 +1763,9 @@ function sceneMix(name, beat) {
     default: return { beam: 1, wash: 1, screen: 1, sides: 1, laser: 1 };
   }
 }
+// the shapes 'hits' slams between: spread along the row, crossing, tilt, and how much the back row differs
+const HITS = [[0.3, 0, 0.55, -0.3], [0, 0, 0.05, 0.1], [-0.3, 0, 0.4, 0], [0, 0.5, 0.3, 0.2], [0.42, 0, 0.15, 0.4], [0, 0, 0.68, -0.4], [0, -0.45, 0.35, 0], [0.2, 0, 0, 0.6]];
+const DUO = new Set(['circle', 'split', 'cross', 'fan', 'wave', 'eight', 'hits']);
 function pickLook(beat, drop) {
   // Listeners use the DJ's chosen pattern from the sync packet.
   if (remote.on) return;
@@ -1740,18 +1776,18 @@ function pickLook(beat, drop) {
   if (freshDrop) {
     look.drop = brain.lastDrop;
     if (light.style !== 'chill') {
-      const looks = ['fan', 'cross', 'ripple', 'split', 'circle', 'sweep'];
+      const looks = ['hits', 'fan', 'cross', 'ripple', 'hits', 'split', 'eight', 'sweep'];
       look.name = looks[(++look.dropIndex) % looks.length];
       return;
     }
   }
   const hot = brain.hype > 62, r = Math.random();
   // chill: no chases or flashing pairs, just slow sweeps, fans and downlights that glow
-  if (light.style === 'chill' || (brain.playing && brain.lowSince > 9)) { look.name = ['sweep', 'circle', 'fan', 'wave'][Math.floor(r * 4)]; return; }
-  if (light.style === 'rave') { look.name = drop ? 'sweep' : ['chase', 'pingpong', 'pairs', 'split', 'sweep', 'cross'][Math.floor(r * 6)]; return; }
+  if (light.style === 'chill' || isLull()) { look.name = ['sweep', 'circle', 'fan', 'wave', 'eight'][Math.floor(r * 5)]; return; }
+  if (light.style === 'rave') { look.name = drop ? 'sweep' : ['hits', 'chase', 'pingpong', 'pairs', 'split', 'hits', 'cross'][Math.floor(r * 7)]; return; }
   look.name = drop ? (r < 0.6 ? 'sweep' : 'fan')
-    : hot ? ['sweep', 'circle', 'fan', 'pairs', 'chase', 'wave', 'split', 'cross'][Math.floor(r * 8)]
-    : ['down', 'wave', 'pingpong', 'pairs', 'sweep', 'circle'][Math.floor(r * 6)];
+    : hot ? ['sweep', 'circle', 'fan', 'pairs', 'chase', 'wave', 'split', 'cross', 'hits', 'eight'][Math.floor(r * 10)]
+    : ['down', 'wave', 'pingpong', 'pairs', 'sweep', 'circle', 'eight'][Math.floor(r * 7)];
 }
 function lights(t, dt) {
   const c = cc(); const M = c && (c.decks.find((d) => d.master && d.playing) || c.decks.find((d) => d.playing));
@@ -1774,19 +1810,22 @@ function lights(t, dt) {
   const preDrop = remote.on && typeof remote.p.preDrop === 'boolean' ? remote.p.preDrop && light.fx.blackout !== false : localBlackout;
   light.preDrop = preDrop;
   setVisualBlackout(preDrop);
-  const lull = brain.playing && brain.lowSince > 9;
+  const lull = isLull();
   const chill = light.style === 'chill' || lull;
   const rave = light.style === 'rave' && !lull;
   const dropHit = t - brain.lastDrop < 0.25;
   // energetic punches on every kick; chill breathes slowly over two bars instead
-  const pulse = chill ? 0.5 + 0.5 * Math.sin(beat * Math.PI / 4) : (M || locked) ? Math.pow(1 - (((beat % 1) + 1) % 1), 3) : inputMode ? THREE.MathUtils.clamp((brain.bassFast - brain.bassSlow * 0.85) * 3.5, 0, 1) : 0.3;
+  // the beat grid says when a kick is due, the ears say whether there is one: no kick, no thump (a third of it stays, so the rig never freezes)
+  const H = hear, ear = H.heard && brain.playing ? 1 : 0, thump = Math.pow(1 - (((beat % 1) + 1) % 1), 3), talk = brain.talk || 0, voice = ear || talk > 0.1 ? (talk > 0.1 && inputMode ? extEars.voice : H.voice) : 0;
+  const snare = ear && !chill ? H.snare * (light.fx.blinders === false ? 0.4 : 1) : 0, hat = ear && !chill ? H.hat : 0;
+  const pulse = talk > 0.4 && !brain.playing ? 0.2 + 0.8 * voice : chill ? 0.5 + 0.5 * Math.sin(beat * Math.PI / 4) : (M || locked) ? (ear ? Math.max(thump * (0.3 + 0.7 * H.groove), H.kick * 0.4) : thump) : inputMode ? ear && ext.mic ? H.kick : THREE.MathUtils.clamp((brain.bassFast - brain.bassSlow * 0.85) * 3.5, 0, 1) : 0.3;
   const bright = 0.35 + 1.3 * light.intensity;     // the slider is BRIGHTNESS now (0.35x to 1.65x of normal)
   const k = chill ? 0.3 : rave ? 0.85 : 0.55;      // how fast the rig moves and how hard it reacts follows the AUTO style, not the slider
   const energy = Math.min(1, brain.bassFast * (0.6 + 1.4 * k));
   const drop = t - brain.lastDrop < 0.5 + 2.5 * k;
   if (!remote.on) autoFx(t, beat); // on a listener's screen the DJ's club makes these choices
   // blackout: the music cut out mid-set, so the rig goes dark until it comes back
-  const cut = light.fx.blackout && !brain.playing && t - auto.lastPlay < 30; // the music cut out mid-set
+  const cut = light.fx.blackout && !brain.playing && t - auto.lastPlay < 30 && talk < 0.3; // the music cut out mid-set (but not to a DJ who is talking)
   const hitOn = !chill && light.fx.blinders && beat < auto.blindUntil;            // a blinder hit on a drop
   const scrDark = !light.on || cut || hitOn;
   const dark = scrDark || preDrop || !!light.adDark; // the advert can hold the rig dark while the screen still plays
@@ -1802,6 +1841,7 @@ function lights(t, dt) {
   const strobe = light.fx.blinders !== false && !chill && !preDrop && ((drop && ((beat * 4) % 1 + 1) % 1 < 0.35)
     || (rave && energy > 0.45 && ((beat % 4) + 4) % 4 > 3 && ((beat * 2) % 1 + 1) % 1 < 0.4)      // rave: a burst on the last beat of every bar
     );
+  if (H.change && ear && !remote.on && buildAmt < 0.15 && beat - (look.changed ?? -99) > 8) { look.changed = beat; look.block = null; scn.until = Math.min(scn.until, beat); }   // the music moved to a new section, so the rig does too
   pickLook(beat, drop);
   // scenes: the rig is never just "everything on". Every 8 or 16 beats it picks what is lit (all of it, just the heads, just the screens, screens and lasers, two heads in the dark, flashing on the beat, a strobing screen),
   // chosen by what the music is doing (a build, a lull, the groove) and by the AUTO style. A drop always brings everything back.
@@ -1838,50 +1878,65 @@ function lights(t, dt) {
     const u = b.userData, mirror = i % 2 ? -1 : 1, col = i % 4, row = Math.floor(i / 4);
     const base = chill ? 0.3 + 0.2 * pulse + 0.15 * energy : 0.12 + (0.25 + 0.5 * energy) * (0.5 + 0.5 * pulse) * (brain.hype / 100 + 0.3);
     let P = 0, T = 0, lvl = base;
+    const hold = ((Math.floor(beat / 4) % 4) + 4) % 4;   // chases hold a position for a bar, then the whole rig moves to the next
     const b4 = Math.floor(beat) % 4, b8 = Math.floor(beat) % 8;
     const lk = buildAmt > 0.15 && !chill ? 'fan' : look.name;
     switch (lk) {
       case 'down': lvl = chill ? base : 0.3 + 0.25 * pulse; break;                                          // all straight down, still
-      case 'chase': lvl = (row ? 3 - b4 : b4) === col ? 0.75 : 0; break;                      // one at a time along the row, rows opposite ways
-      case 'pingpong': { const p = b8 < 4 ? b8 : 7 - b8; lvl = p === col ? 0.75 : 0; break; } // back and forth along the row
-      case 'pairs': lvl = (Math.floor(beat) % 2) === (col % 2) ? 0.6 * (0.4 + 0.6 * pulse) : 0; break; // alternate pairs on each beat
+      case 'chase': P = (col - 1.5) * 0.24 * (hold % 2 ? 1 : -0.7); T = [0.12, 0.42, 0.62, 0.3][hold]; lvl = (row ? 3 - b4 : b4) === col ? 0.75 : 0; break;                      // one at a time along the row, rows opposite ways
+      case 'pingpong': { P = mirror * [0.1, 0.5, 0.3, 0.65][hold]; T = [0.5, 0.2, 0.62, 0.35][hold]; const p = b8 < 4 ? b8 : 7 - b8; lvl = p === col ? 0.75 : 0; break; } // back and forth along the row
+      case 'pairs': P = (col < 2 ? 1 : -1) * [0.45, 0.1, -0.35, 0.25][hold]; T = [0.3, 0.6, 0.35, 0.05][hold]; lvl = (Math.floor(beat) % 2) === (col % 2) ? 0.6 * (0.4 + 0.6 * pulse) : 0; break; // alternate pairs on each beat
       case 'fan': P = (col - 1.5) * 0.32 * (1 - 0.7 * buildAmt) + (chill ? Math.sin(beat * Math.PI / 16 + col) * 0.12 : 0); T = 0.38 - 0.3 * buildAmt; lvl = chill ? base : 0.25 + 0.5 * pulse + 0.5 * buildAmt; break;          // still fan out over the crowd
       case 'cross': P = mirror * (0.28 + 0.32 * Math.sin(beat * Math.PI / 8)); T = 0.25 + 0.18 * Math.cos(beat * Math.PI / 8 + row); lvl = 0.35 + 0.38 * pulse; break;
       case 'ripple': P = (col - 1.5) * 0.2; T = 0.2 + 0.3 * Math.sin(beat * Math.PI / 4 - col * 0.65 + row); lvl = 0.18 + 0.62 * Math.pow(0.5 + 0.5 * Math.sin(beat * Math.PI / 2 - col * 0.8 + row), 2); break;
       case 'circle': P = 0.55 * Math.cos(beat * Math.PI / 8 * (chill ? 0.5 : 1) + i * 0.785); T = 0.32 + 0.3 * Math.sin(beat * Math.PI / 8 * (chill ? 0.5 : 1) + i * 0.785); lvl = chill ? base : 0.34 + 0.34 * pulse; break;   // every head draws a circle, one after the other
       case 'wave': P = (col - 1.5) * 0.12; T = 0.24 + 0.42 * Math.sin(beat * Math.PI / 8 - col * 0.55 - row * 1.1); lvl = chill ? base : 0.3 + 0.4 * pulse; break;            // a wave rolling over the crowd
+      case 'hits': { const n = ((Math.floor(beat) % 8) + 8) % 8, q = HITS[n]; P = (col - 1.5) * q[0] + mirror * q[1]; T = q[2] + row * q[3]; lvl = 0.35 + 0.55 * pulse; break; }   // a new shape slammed in on every beat, then held
+      case 'eight': { const a = beat * Math.PI / 8 * (chill ? 0.5 : 1) + col * 0.5 + row * Math.PI; P = 0.6 * Math.sin(a); T = 0.32 + 0.24 * Math.sin(a * 2); lvl = chill ? base : 0.34 + 0.36 * pulse; break; }            // figures of eight, the rows opposite each other
       case 'split': { const o = 0.5 + 0.5 * Math.sin(beat * Math.PI / 8); P = (col < 2 ? -1 : 1) * (0.1 + 0.62 * o) * (col % 3 ? 0.5 : 1); T = 0.16 + 0.24 * (1 - o); lvl = 0.34 + 0.4 * pulse; break; }   // the rig opens and closes like a gate
       default:                                                                                 // sweeping
         P = mirror * Math.sin(beat * Math.PI / 4 * speed + i * 0.8) * 0.7;
         T = 0.3 + Math.cos(beat * Math.PI / 8 * speed + i * 0.6) * 0.35;
     }
-    u.pan.rotation.y = P; u.tilt.rotation.x = T;
-    b.position.set(u.x, u.y, u.z); b.rotation.set(T, P, 0, 'YXZ');
-    const hex = colours[(lk === 'sweep' ? i + step : step) % colours.length];
+    // claps and snares flick every other head; the whole rig swells with the loudness of the track
+    if (ear && !chill) { lvl = lvl * (0.72 + 0.4 * H.loud) + (lvl > 0.02 && (i + row + Math.floor(beat)) % 2 ? 0.34 * snare : 0); }
+    // the DJ is on the mic: the two middle heads swing round and hold them in white, breathing with the voice, and the rest hang back
+    const spot = talk > 0.05 && row === 0 && (col === 1 || col === 2);
+    if (spot) { const dx = 0 - u.x, dy = 1.75 - u.y, dz = 1.3 - u.z, ln = Math.hypot(dx, dy, dz); P += (Math.atan2(dx, dz) - P) * talk; T += (-Math.acos(-dy / ln) - T) * talk; lvl += (0.5 + 0.4 * voice - lvl) * talk; }
+    else if (talk > 0.05) lvl *= 1 - 0.65 * talk;
+    // heads have weight: they accelerate, travel and settle. Quick on a drop or a hit, heavy and slow when it is chilled.
+    { const w = preDrop ? 2 : chill ? 2.2 : drop || dropHit ? 15 : lk === 'hits' ? 17 : 8.5, h = Math.min(dt, 0.033);
+      u.P ??= P; u.T ??= T; u.vP = (u.vP || 0) + ((P - u.P) * w * w - 1.7 * w * (u.vP || 0)) * h; u.vT = (u.vT || 0) + ((T - u.T) * w * w - 1.7 * w * (u.vT || 0)) * h; u.P += u.vP * h; u.T += u.vT * h; }
+    u.pan.rotation.y = u.P; u.tilt.rotation.x = u.T;
+    b.position.set(u.x, u.y, u.z); b.rotation.set(u.T, u.P, 0, 'YXZ');
+    // brightness snaps up and falls away like a lamp, so chases leave a tail
+    u.L = lvl >= (u.L ?? 0) ? lvl : Math.max(lvl, (u.L ?? 0) - dt * (chill ? 0.6 : 3.2)); lvl = u.L;
+    const hex = colours[(lk === 'sweep' ? i + step : DUO.has(lk) ? step + ((lk === 'hits' ? row : col === 0 || col === 3 ? 1 : 0)) : step) % colours.length];   // two colours working against each other in the big looks
     if (chill) b.material.color.lerp(_col.setHex(hex), Math.min(1, dt * 1.2)); // colours melt into each other
     else b.material.color.setHex(hex);
-    if (strobe) b.material.color.lerp(WHITE, 0.6);
+    if (strobe) b.material.color.lerp(WHITE, 0.6); else if (snare > 0.05) b.material.color.lerp(WHITE, 0.4 * snare);
+    if (spot) b.material.color.lerp(WHITE, 0.85 * talk);
     if (buildAmt > 0) b.material.color.lerp(WHITE, 0.6 * buildAmt);
     if (rave && !strobe) lvl *= 0.6; // rave keeps the heads low and lets the lasers carry it
-    if (sc.two !== undefined) { const a = sc.two % beams.length, on = i === a || i === beams.length - 1 - a; if (!on) lvl = 0; else lvl = Math.max(lvl, 0.7); }     // two heads on at a time, a mirrored pair that moves on every bar
+    if (sc.two !== undefined) { const a = sc.two % beams.length, on = i === a || i === beams.length - 1 - a; if (!on && !(spot && talk > 0.3)) lvl = 0; else lvl = Math.max(lvl, 0.7); }     // two heads on at a time, a mirrored pair that moves on every bar
     else if (scn.name === 'flash') lvl = 0.9;
-    b.material.opacity = preDrop ? 0 : (lvl + (strobe ? 0.5 : 0) + (dropHit ? 0.8 : 0)) * F * sc.beam * lit * (sc.two !== undefined && lvl === 0 ? 0 : 1);
+    b.material.opacity = preDrop ? 0 : (lvl + (strobe ? 0.5 : 0) + (dropHit ? 0.8 : 0)) * F * (spot ? Math.max(sc.beam, talk) : sc.beam) * lit * (sc.two !== undefined && lvl === 0 ? 0 : 1);
     u.lens.material.color.copy(b.material.color).multiplyScalar(0.4 + b.material.opacity);
     u.ring.material.color.copy(b.material.color).multiplyScalar(0.25 + 1.2 * b.material.opacity);
   });
   // the slow, open looks carry a pattern some of the time; chases and flashes stay clean
-  gobo.kind.value = ['sweep', 'fan', 'circle', 'wave', 'split', 'down'].includes(look.name) && buildAmt < 0.15 ? Math.floor(beat / 16) % 4 : 0;
+  gobo.kind.value = ['sweep', 'fan', 'circle', 'wave', 'split', 'down', 'eight'].includes(look.name) && buildAmt < 0.15 ? Math.floor(beat / 16) % 4 : 0;
   gobo.spin.value = beat * Math.PI / 16; gobo.time.value = t;
   washes.forEach((l, i) => {
     l.target.position.x = Math.sin(beat * Math.PI / 4 * speed + i * 2) * 1.6;
     if (dark) { l.intensity = 0; return; }
     const hex = colours[(i * 2 + step) % colours.length];
     if (chill) l.color.lerp(_col.setHex(hex), Math.min(1, dt * 1.2)); else l.color.setHex(hex);
-    l.intensity = ((chill ? 22 + 18 * pulse + 12 * energy : rave ? 8 + 18 * energy + (strobe ? 70 : 0) : 12 + 40 * energy * (0.6 + 0.4 * pulse) + (strobe ? 60 : 0)) * (1 - 0.5 * buildAmt) + (dropHit ? 90 : 0)) * (preDrop ? 0.05 : 1) * F * sc.wash * lit;
+    l.intensity = ((chill ? 22 + 18 * pulse + 12 * energy : rave ? 8 + 18 * energy + (strobe ? 70 : 0) : 12 + 40 * energy * (0.6 + 0.4 * pulse) + (strobe ? 60 : 0)) * (1 - 0.5 * buildAmt) * (1 + 0.45 * voice) * (1 - 0.5 * talk) + 16 * snare + (dropHit ? 90 : 0)) * (preDrop ? 0.05 : 1) * F * sc.wash * lit;
   });
-  updateSideBars(beat, chill, strobe || (sc.flash && scn.name === 'strobeScreen'), dark || preDrop, hitOn, drop, pulse, F * sc.sides * Math.min(1.3, bright));
+  updateSideBars(beat, chill, strobe || (sc.flash && scn.name === 'strobeScreen'), dark || preDrop, hitOn, drop, pulse, F * sc.sides * Math.min(1.3, bright), hat);
   if (dark) ledMat.color.setRGB(preDrop ? 0 : 0.04, preDrop ? 0 : 0.04, preDrop ? 0 : 0.04);
-  else ledMat.color.setHex(colours[step % colours.length]).multiplyScalar(0.45 + 0.55 * pulse);
+  else ledMat.color.setHex(colours[step % colours.length]).multiplyScalar(0.4 + 0.5 * pulse + 0.35 * hat);
   // the haze picks up whatever the rig is throwing, shaft by shaft
   updateAtmos(t, colours, step, Math.min(1, energy + 0.5 * buildAmt + (dropHit ? 0.5 : 0)), strobe, dark, F * Math.max(sc.beam, sc.wash * 0.5) * Math.min(1.3, bright));
   // the giant C's double as blinders: they blast white on a hit, strobe on a drop, and stay glowing through a blackout
@@ -1891,7 +1946,7 @@ function lights(t, dt) {
   updateCs(auto.blind);
   if (preDrop && screen.white && screen.blue) { screen.white.emissiveIntensity = 0; screen.blue.emissiveIntensity = 0; }
   if (bloom) bloom.strength = (LITE ? 0.34 : 0.4) * (1 - 0.3 * auto.blind); // a blinder hit blows out enough on its own: ease the glow so the crowd stays visible
-  updateScreen(t, beat, pulse, colours, step, scrDark || preDrop, strobe || hitOn || !!sc.flash, sc.screen * (buildAmt > 0.15 ? Math.max(0.15, calm) : 1), bright);
+  updateScreen(t, beat, Math.max(pulse, 0.7 * snare, 0.8 * voice * Math.max(0.5, talk)), colours, step, scrDark || preDrop, strobe || hitOn || !!sc.flash, sc.screen * (buildAmt > 0.15 ? Math.max(0.15, calm) : 1), bright);
   updateLasers(t, beat, dark || calm < 0.2 || sc.laser < 0.05);
   updateCo2(dt, t);
   // the crowd takes the show: its own glow is low (so the beams and washes do the lighting), tints towards the rig's colour, and drops away in a blackout
@@ -1932,7 +1987,7 @@ function autoFx(t, beat) {
       else if (!breakdown && Math.random() < 0.18) { auto.laser = 'kick'; auto.laserEnd = beat + 8; }
     }
   }
-  if ((light.style === 'chill' || (brain.playing && brain.lowSince > 9)) && auto.laser && auto.laser !== 'slow' && auto.laser !== 'sheet') auto.laser = Math.random() < 0.5 ? 'slow' : 'sheet';
+  if ((light.style === 'chill' || isLull()) && auto.laser && auto.laser !== 'slow' && auto.laser !== 'sheet') auto.laser = Math.random() < 0.5 ? 'slow' : 'sheet';
   if (!light.fx.laser) auto.laser = null;
 }
 
@@ -2036,60 +2091,69 @@ const NOISE_GLSL = `
 // the haze itself: slices facing the camera at increasing depths, each sampling the noise at its own point in the
 // room and adding the light of every shaft that passes nearby. Viewed from any angle it reads as one volume.
 const atmos = { group: null, slices: [], uni: null, pools: [], spots: [], dots: null, dotPos: null, dotCol: null, dotN: 0 };
+// The fog. For every pixel it walks from the camera into the room and adds up the light the smoke catches on the way: every beam and wash, the glow off
+// the big screen, and a low carpet of dry ice on the dance floor. It stops at whatever is in the way, so people stand in it rather than behind it.
+// Drawn at half size and smoothed, which is both cleaner and quicker than the stack of flat sheets it replaced.
 function buildHaze() {
-  const n = LITE ? 8 : 15;
-  const uni = atmos.uni = {
-    uTime: { value: 0 }, uTint: { value: new THREE.Color(0, 0, 0) }, uN: { value: 0 },
+  atmos.uni = {
+    uTime: { value: 0 }, uTint: { value: new THREE.Color(0, 0, 0) }, uN: { value: 0 }, uScreen: { value: new THREE.Color(0, 0, 0) }, uLow: { value: 0.5 },
     uO: { value: Array.from({ length: MAX_SHAFTS }, () => new THREE.Vector3()) },
     uD: { value: Array.from({ length: MAX_SHAFTS }, () => new THREE.Vector3(0, -1, 0)) },
     uC: { value: Array.from({ length: MAX_SHAFTS }, () => new THREE.Color(0, 0, 0)) },
     uR: { value: Array.from({ length: MAX_SHAFTS }, () => new THREE.Vector3(0.06, 0.086, 8)) }, // start radius, spread, length
     uBox0: { value: new THREE.Vector3(-ROOM.w / 2, 0, ROOM.z1) }, uBox1: { value: new THREE.Vector3(ROOM.w / 2, ROOM.h, ROOM.z0) },
+    tDepth: { value: null }, uInvP: { value: new THREE.Matrix4() }, uCam: { value: new THREE.Matrix4() },
   };
-  const vs = 'varying vec3 vW; void main(){ vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }';
-  const fs = `${NOISE_GLSL}
-    #define M ${MAX_SHAFTS}
-    uniform float uTime, uWeight; uniform int uN; uniform vec3 uTint, uBox0, uBox1;
-    uniform vec3 uO[M], uD[M], uC[M], uR[M];
-    varying vec3 vW;
-    void main(){
-      if (any(lessThan(vW, uBox0)) || any(greaterThan(vW, uBox1))) discard;   // only inside the room
-      float dens = hazeAt(vW, uTime);
-      vec3 col = uTint;
-      for (int i = 0; i < M; i++){
-        if (i >= uN) break; if (uC[i].r + uC[i].g + uC[i].b < 0.002) continue;
-        vec3 rp = vW - uO[i]; float t = dot(rp, uD[i]);
-        if (t <= 0.0 || t >= uR[i].z) continue;
-        float r = uR[i].x + uR[i].y * t, rad = length(rp - uD[i] * t);
-        float g = 1.0 - smoothstep(r * 0.15, r * 1.2, rad);
-        col += uC[i] * g * g / (1.0 + t * 0.32);
-      }
-      gl_FragColor = vec4(col * dens * uWeight, 1.0);
-    }`;
   const g = atmos.group = new THREE.Group();
-  const plane = new THREE.PlaneGeometry(2, 2);
-  for (let i = 0; i < n; i++) {
-    const a = i / (n - 1), d = 0.7 * Math.pow(17 / 0.7, a);              // closer slices are packed tighter
-    const next = 0.7 * Math.pow(17 / 0.7, Math.min(1, (i + 1) / (n - 1)));
-    const m = new THREE.ShaderMaterial({ vertexShader: vs, fragmentShader: fs, uniforms: { ...uni, uWeight: { value: Math.max(0.15, next - d) * (LITE ? 0.16 : 0.12) } },
-      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, fog: false });
-    const s = new THREE.Mesh(plane, m); s.userData.d = d; s.frustumCulled = false; s.renderOrder = -1;
-    g.add(s); atmos.slices.push(s);
-  }
   g.add(buildPools(), buildLaserDots());
   return g;
 }
-// keep the slices in front of the camera, each just big enough to fill the view at its depth
-function syncHaze() {
-  if (!atmos.group || !camera) return;
-  camera.updateMatrixWorld();
-  const k = Math.tan((camera.fov * Math.PI) / 360) * 1.08;
-  for (const s of atmos.slices) {
-    const d = s.userData.d, h = d * k;
-    s.position.copy(camera.position).add(_v.set(0, 0, -d).applyQuaternion(camera.quaternion));
-    s.quaternion.copy(camera.quaternion);
-    s.scale.set(h * camera.aspect, h, 1);
-  }
+function fogPass() {
+  const STEPS = LITE ? 12 : 16, DIV = LITE ? 3 : 2, vs = 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }';
+  const opt = { type: THREE.HalfFloatType, depthBuffer: false }, A = new THREE.WebGLRenderTarget(4, 4, opt), B = new THREE.WebGLRenderTarget(4, 4, opt), px = new THREE.Vector2();
+  const march = new FullScreenQuad(new THREE.ShaderMaterial({ uniforms: atmos.uni, vertexShader: vs, depthTest: false, depthWrite: false, fragmentShader: `${NOISE_GLSL}
+    #define M ${MAX_SHAFTS}
+    varying vec2 vUv; uniform sampler2D tDepth; uniform mat4 uInvP, uCam; uniform float uTime, uLow; uniform int uN; uniform vec3 uTint, uScreen, uBox0, uBox1; uniform vec3 uO[M], uD[M], uC[M], uR[M];
+    float bayer(vec2 p){ vec2 q = mod(floor(p), 4.0); vec2 h = mod(q, 2.0), k = floor(q / 2.0);
+      return (4.0 * (2.0 * abs(h.x - h.y) + h.y) + 2.0 * abs(k.x - k.y) + k.y + 0.5) / 16.0; }
+    void main(){
+      vec4 v = uInvP * vec4(vUv * 2.0 - 1.0, texture2D(tDepth, vUv).r * 2.0 - 1.0, 1.0); v.xyz /= v.w;
+      vec3 o = uCam[3].xyz, d = (uCam * vec4(v.xyz, 0.0)).xyz; float far = length(d); d /= far;
+      vec3 id = 1.0 / (d + vec3(equal(d, vec3(0.0))) * 1e-5), a = (uBox0 - o) * id, b = (uBox1 - o) * id, lo = min(a, b), hi = max(a, b);
+      float t0 = max(0.05, max(lo.x, max(lo.y, lo.z))), t1 = min(min(far, 17.0), min(hi.x, min(hi.y, hi.z)));
+      vec3 sum = vec3(0.0);
+      if (t1 > t0) {
+        float ds = (t1 - t0) / ${STEPS}.0, k = bayer(gl_FragCoord.xy);
+        for (int i = 0; i < ${STEPS}; i++){
+          vec3 p = o + d * (t0 + (float(i) + k) * ds);
+          float dens = hazeAt(p, uTime), low = 0.0;
+          if (p.y < 0.9) { float w = smoothstep(0.9, 0.0, p.y); low = uLow * w * w * smoothstep(0.32, 0.75, n3(vec3(p.x * 1.1 + uTime * 0.09, p.y * 2.4 - uTime * 0.05, p.z * 1.1 + uTime * 0.05)) * 0.7 + n3(p * 3.1 + uTime * 0.13) * 0.3) * 3.2; }   // dry ice, curling
+          vec3 q = p - vec3(0.0, 2.3, 1.3), c = uTint + uScreen / (1.0 + dot(q, q) * 0.55);
+          for (int j = 0; j < M; j++){
+            if (j >= uN) break; if (uC[j].r + uC[j].g + uC[j].b < 0.002) continue;
+            vec3 rp = p - uO[j]; float t = dot(rp, uD[j]); if (t <= 0.0 || t >= uR[j].z) continue;
+            float R = max(0.13, uR[j].x + uR[j].y * t), rad = length(rp - uD[j] * t), g = 1.0 - smoothstep(R * 0.1, R * 1.25, rad);
+            c += uC[j] * g * g * (0.75 + 0.5 * pow(max(0.0, -dot(d, uD[j])), 4.0)) * smoothstep(uR[j].z, uR[j].z * 0.6, t) / (1.0 + t * 0.3);   // brighter when the beam points at you, as real smoke is
+          }
+          sum += c * (dens + low) * ds;
+        }
+      }
+      gl_FragColor = vec4(sum * 0.125, min(far, 60.0));
+    }` }));
+  // the walk starts at one of 16 offsets per pixel; averaging each 4 x 4 block cancels that pattern exactly. Pixels at a different depth are left out so outlines stay crisp.
+  const smooth = new FullScreenQuad(new THREE.ShaderMaterial({ uniforms: { t: { value: A.texture }, px: { value: px } }, vertexShader: vs, depthTest: false, depthWrite: false,
+    fragmentShader: `varying vec2 vUv; uniform sampler2D t; uniform vec2 px; void main(){ vec4 c = texture2D(t, vUv); vec3 s = vec3(0.0); float w = 0.0;
+      for (int x = -2; x < 2; x++) for (int y = -2; y < 2; y++){ vec4 q = texture2D(t, vUv + vec2(float(x), float(y)) * px); float k = 0.02 + 1.0 / (1.0 + abs(q.a - c.a) * 5.0); s += q.rgb * k; w += k; }
+      gl_FragColor = vec4(s / w, c.a); }` }));
+  const lay = new FullScreenQuad(new THREE.ShaderMaterial({ uniforms: { t: { value: B.texture } }, vertexShader: vs, depthTest: false, depthWrite: false, transparent: true, blending: THREE.AdditiveBlending,
+    fragmentShader: 'varying vec2 vUv; uniform sampler2D t; void main(){ vec3 c = texture2D(t, vUv).rgb; float n = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5; gl_FragColor = vec4(max(vec3(0.0), c * (1.0 + n * 0.05) + n * 0.0015), 1.0); }' }));   // a hair of grain stops banding in the dark
+  return { enabled: true, needsSwap: false, clear: false, renderToScreen: false, isPass: true,
+    setSize(w, h) { const W = Math.max(4, Math.ceil(w / DIV)), H = Math.max(4, Math.ceil(h / DIV)); A.setSize(W, H); B.setSize(W, H); px.set(1 / W, 1 / H); },
+    render(ren, write, read) {
+      const u = atmos.uni, auto_ = ren.autoClear; u.tDepth.value = read.depthTexture; u.uInvP.value.copy(camera.projectionMatrixInverse); u.uCam.value.copy(camera.matrixWorld);
+      ren.autoClear = false; ren.setRenderTarget(A); march.render(ren); ren.setRenderTarget(B); smooth.render(ren); ren.setRenderTarget(read); lay.render(ren); ren.autoClear = auto_;
+    },
+    dispose() { A.dispose(); B.dispose(); } };
 }
 
 // pools of light where the beams meet the floor: an ellipse stretched by how low the beam is raking
@@ -2165,7 +2229,7 @@ function updateAtmos(t, colours, step, energy, strobe, dark, F) {
     _o.set(0, -0.15, 0).applyMatrix4(b.matrixWorld);
     _dir.set(0, -1, 0).transformDirection(b.matrixWorld);
     const lvl = dark ? 0 : b.material.opacity;
-    if (n < MAX_SHAFTS) {
+    if (lvl > 0.004 && n < MAX_SHAFTS) {   // only the lit ones: the fog pays for every shaft it is given
       u.uO.value[n].copy(_o); u.uD.value[n].copy(_dir);
       u.uC.value[n].copy(b.material.color).multiplyScalar(lvl * 0.9);
       u.uR.value[n].set(0.06, 0.086, 8.2); n++;
@@ -2198,6 +2262,8 @@ function updateAtmos(t, colours, step, energy, strobe, dark, F) {
     u.uR.value[n].set(0.12, Math.tan(l.angle) * 0.85, 7.5); n++;
   }
   u.uN.value = n;
+  if (screen.light) u.uScreen.value.copy(screen.light.color).multiplyScalar(dark && !(screen.blast > 0.05) ? 0 : Math.min(14, screen.light.intensity) * 0.02 * Math.min(1, F + 0.2));
+  { const want = brain.lowSince > 2.5 || light.style === 'chill' ? 1 : 0.45; u.uLow.value += (want - u.uLow.value) * 0.01; }   // the dry ice builds in a breakdown
   if (atmos.dots) atmos.dots.material.uniforms.scale.value = renderer ? renderer.domElement.height : 600;
 }
 
@@ -2624,7 +2690,6 @@ function frameBody(dt, t) {
   if (camView === 'pan' && mode === 'club') updatePanCam(curBeat);
   if (camView === 'pov' && mode === 'club') updatePovCam(t);
   if (window.__adFrame) window.__adFrame(camera, dt, t);
-  syncHaze();
   composer.render();
   if (snapReq) { const r = snapReq; snapReq = null; try { const cv = document.createElement('canvas'); cv.width = 224; cv.height = 126; cv.getContext('2d').drawImage(renderer.domElement, 0, 0, 224, 126); r(cv.toDataURL('image/jpeg', 0.55)); } catch (_) { r(null); } }
   updateDj(dt, t);
@@ -2783,10 +2848,16 @@ async function startClub() {
   buildScene();
   buildConfetti();
   // bloom: the brightest things (lasers, neon C's, the screen, blinders, lenses) bleed light like they do through real haze
-  composer = new EffectComposer(renderer);
-  composer.addPass(new RenderPass(scene, camera));
+  // 4x smoothing on computers: clean edges on people, beams and lasers. The depth picture is what the fog reads to know where people are.
+  const rt = new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType, samples: LITE ? 0 : 4 }); rt.depthTexture = new THREE.DepthTexture(4, 4, THREE.UnsignedIntType);
+  composer = new EffectComposer(renderer, rt);
+  composer.addPass(new RenderPass(scene, camera)); composer.addPass(fogPass());
   const fxPass = new RenderPass(fx, camera); fxPass.clear = false; fxPass.clearDepth = false; composer.addPass(fxPass);
   bloom = LITE ? new UnrealBloomPass(new THREE.Vector2(256, 256), 0.34, 0.45, 0.88) : new UnrealBloomPass(new THREE.Vector2(256, 256), 0.4, 0.5, 0.88); composer.addPass(bloom);
+  // the glow spreads whatever it is given, so one broken pixel (not a number) would black out half the picture for a frame: it is dropped here. Tested by its bits,
+  // because graphics drivers are allowed to optimise an ordinary "is this a number" check away.
+  { const hp = bloom.materialHighPassFilter, line = 'vec4 texel = texture2D( tDiffuse, vUv );';
+    if (hp && hp.fragmentShader.includes(line)) hp.fragmentShader = hp.fragmentShader.replace(line, line + ' { uvec4 e = floatBitsToUint(texel) & 0x7f800000u; if (any(equal(e, uvec4(0x7f800000u)))) texel = vec4(0.0, 0.0, 0.0, 1.0); }'); else console.warn('bloom guard not fitted'); }
   composer.addPass(new OutputPass());
   resize();
   // The DJ and room are enough for the first useful frame. Let the crowd download
@@ -2832,4 +2903,4 @@ const preloadClub = () => { if (!started && mode === 'off') start().catch((e) =>
 const whenIdle = () => (window.requestIdleCallback ? window.requestIdleCallback(preloadClub, { timeout: 6000 }) : setTimeout(preloadClub, 3000));
 if (document.readyState === 'complete') setTimeout(whenIdle, 1500); else addEventListener('load', () => setTimeout(whenIdle, 1500));
 window.addEventListener('resize', () => { if (renderer && mode !== 'off') resize(); });
-window.__club = { inputLevel: () => brain.level || 0, get inputOn() { return inputMode && !!ext.mic; }, snapshot, live, remote, useInput, useStream, stopInput, applySync, endSync, syncPacket, setVeil, get scene() { return scene; }, get clock() { return clock; }, co2: () => { if (light.fx.co2 === false || clock.elapsedTime - (auto.co2Tip ?? -99) < 6) return; auto.co2Tip = clock.elapsedTime; light.sfx.co2 = clock.elapsedTime + SFX_LENGTH.co2; sfx.co2(); }, get camera() { return camera; }, get ready() { return !!dj; }, BACKDROP: { y: 2.32, z: 1.75, r: 2.08 }, look, screen, auto, sfx, chat: (i) => chat(people[i], clock.elapsedTime), hold: (i, c, s) => holdFor(people[i], c, s), tick: (dt, t) => { think(dt, t); updatePeople(dt); updateFlying(dt); updateTexts(dt); }, brain, people, light, setLight, connectRoom, react: (i, c) => react(people[i], c, ['TEST'], true), throwAt, raise: (i, k, s) => raise(people[i], k, s), confetti: () => fireConfetti(clock.elapsedTime), get dj() { return dj; }, step: (n = 60, dt = 1 / 60) => { for (let i = 0; i < n; i++) { clock.elapsedTime += dt; frameBody(dt, clock.elapsedTime); } } };   // step: run frames by hand (for testing in a hidden tab)
+window.__club = { get hear() { return hear; }, ears: { deck: deckEars, ext: extEars }, inputLevel: () => brain.level || 0, get inputOn() { return inputMode && !!ext.mic; }, snapshot, live, remote, useInput, useStream, stopInput, applySync, endSync, syncPacket, setVeil, get scene() { return scene; }, get clock() { return clock; }, co2: () => { if (light.fx.co2 === false || clock.elapsedTime - (auto.co2Tip ?? -99) < 6) return; auto.co2Tip = clock.elapsedTime; light.sfx.co2 = clock.elapsedTime + SFX_LENGTH.co2; sfx.co2(); }, get camera() { return camera; }, get ready() { return !!dj; }, BACKDROP: { y: 2.32, z: 1.75, r: 2.08 }, look, screen, auto, sfx, chat: (i) => chat(people[i], clock.elapsedTime), hold: (i, c, s) => holdFor(people[i], c, s), tick: (dt, t) => { think(dt, t); updatePeople(dt); updateFlying(dt); updateTexts(dt); }, brain, people, light, setLight, connectRoom, react: (i, c) => react(people[i], c, ['TEST'], true), throwAt, raise: (i, k, s) => raise(people[i], k, s), confetti: () => fireConfetti(clock.elapsedTime), get dj() { return dj; }, step: (n = 60, dt = 1 / 60) => { for (let i = 0; i < n; i++) { clock.elapsedTime += dt; frameBody(dt, clock.elapsedTime); } } };   // step: run frames by hand (for testing in a hidden tab)

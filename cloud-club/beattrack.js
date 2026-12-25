@@ -14,7 +14,7 @@ export class OnsetDetector {
     this.y += this.a * (x - this.y);
     const v = Math.abs(this.y); this.env = v > this.env ? v : this.env * this.rel;
     let hit = false;
-    if (this.env > this.slow * 2.1 + 0.004 && this.env > this.prev && t - this.last > 0.2) { hit = true; this.last = t; this.slow = this.env * 0.7; }
+    if (this.env > this.slow * 2.1 + 0.0015 && this.env > this.prev && t - this.last > 0.2) { hit = true; this.last = t; this.slow = this.env * 0.7; }
     this.prev = this.env; this.slow += (this.env - this.slow) * this.sl;
     return hit;
   }
